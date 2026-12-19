@@ -341,13 +341,28 @@ class WindowsExecutor:
         if sys.platform != "win32":
             return ExecutionOutcome(False, "WindowsExecutor requires win32", (time.perf_counter() - t0) * 1000.0)
 
-        # Fast window guard (~1 ms): verify expected_window matches foreground before key/hotkey/click dispatch
+        # Fast window guard (~1 ms): verify expected_window matches foreground OR its GA_ROOTOWNER (modal child)
         if expected_window and cmd.action in {"press_key", "hotkey", "type_text", "click", "double_click", "right_click"}:
             fg_title = self.get_active_window_title()
-            if expected_window.lower() not in fg_title.lower():
+            matched = expected_window.lower() in fg_title.lower()
+            if not matched and sys.platform == "win32":
+                try:
+                    user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+                    fg = user32.GetForegroundWindow()
+                    if fg:
+                        owner = user32.GetAncestor(fg, 3)  # GA_ROOTOWNER = 3
+                        if owner and owner != fg:
+                            ln = user32.GetWindowTextLengthW(owner)
+                            if ln > 0:
+                                buf = ctypes.create_unicode_buffer(ln + 1)
+                                user32.GetWindowTextW(owner, buf, ln + 1)
+                                matched = expected_window.lower() in buf.value.lower()
+                except Exception:
+                    pass
+            if not matched:
                 return ExecutionOutcome(
                     ok=False,
-                    message=f"[ABORTED] Foreground window '{fg_title}' does not match expected '{expected_window}'",
+                    message=f"[ABORTED] Foreground window '{fg_title}' (and owner) does not match expected '{expected_window}'",
                     latency_ms=(time.perf_counter() - t0) * 1000.0,
                     verified=False,
                 )

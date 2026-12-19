@@ -185,7 +185,79 @@ fn handle(req: EngineRequest) -> EngineResponse {
                 ok_res(input::press_hotkey(&keys))
             }
         }
-        "release_all" => ok_res(input::release_all_inputs()),
+        "release_all" => {
+            input::request_cancel_input();
+            let res = input::release_all_inputs();
+            input::clear_cancel_input();
+            ok_res(res)
+        }
+        "cancel_input" => {
+            input::request_cancel_input();
+            ok_res(input::release_all_inputs())
+        }
+        "drag_smooth" => {
+            let x1 = req.params["x1"].as_i64().unwrap_or(0) as i32;
+            let y1 = req.params["y1"].as_i64().unwrap_or(0) as i32;
+            let x2 = req.params["x2"].as_i64().unwrap_or(0) as i32;
+            let y2 = req.params["y2"].as_i64().unwrap_or(0) as i32;
+            let steps = req.params["steps"].as_u64().unwrap_or(60) as u32;
+            ok_res(input::drag_mouse_smooth(x1, y1, x2, y2, steps))
+        }
+        "detect_environment" => {
+            #[cfg(windows)]
+            {
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowRect,
+                    GWL_EXSTYLE, GWL_STYLE, SM_CXSCREEN, SM_CYSCREEN, SM_REMOTESESSION,
+                    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+                };
+                use windows::Win32::Foundation::RECT;
+                unsafe {
+                    let is_rdp = GetSystemMetrics(SM_REMOTESESSION) != 0;
+                    let sw = GetSystemMetrics(SM_CXSCREEN);
+                    let sh = GetSystemMetrics(SM_CYSCREEN);
+                    let fg = GetForegroundWindow();
+                    let mut fullscreen_exclusive = false;
+                    if !fg.0.is_null() {
+                        let mut r = RECT::default();
+                        if GetWindowRect(fg, &mut r).is_ok() {
+                            let covers = (r.right - r.left) >= sw && (r.bottom - r.top) >= sh;
+                            let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+                            let ex_style = GetWindowLongW(fg, GWL_EXSTYLE) as u32;
+                            let is_popup = (style & WS_POPUP.0) != 0 && (style & WS_VISIBLE.0) != 0;
+                            let is_topmost = (ex_style & WS_EX_TOPMOST.0) != 0;
+                            fullscreen_exclusive = covers && (is_popup || is_topmost);
+                        }
+                    }
+                    let warning = if is_rdp {
+                        Some("RDP session detected; fall back to GDI capture with degraded fidelity")
+                    } else if fullscreen_exclusive {
+                        Some("Fullscreen-exclusive/borderless topmost window detected; capture may degrade")
+                    } else {
+                        None
+                    };
+                    EngineResponse {
+                        id: req.id,
+                        ok: true,
+                        message: "environment detected".into(),
+                        data: Some(serde_json::json!({
+                            "is_rdp": is_rdp,
+                            "fullscreen_exclusive": fullscreen_exclusive,
+                            "screen_w": sw,
+                            "screen_h": sh,
+                            "warning": warning,
+                        })),
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            EngineResponse {
+                id: req.id,
+                ok: true,
+                message: "non-windows".into(),
+                data: Some(serde_json::json!({ "is_rdp": false, "fullscreen_exclusive": false })),
+            }
+        }
         "hold_keys_test" => {
             let keys: Vec<String> = req.params["keys"]
                 .as_array()

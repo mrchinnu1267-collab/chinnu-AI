@@ -1,6 +1,17 @@
 pub mod release_guard;
 
 use crate::NativeResult;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static CANCEL_INPUT: AtomicBool = AtomicBool::new(false);
+
+pub fn request_cancel_input() {
+    CANCEL_INPUT.store(true, Ordering::SeqCst);
+}
+
+pub fn clear_cancel_input() {
+    CANCEL_INPUT.store(false, Ordering::SeqCst);
+}
 
 #[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -66,6 +77,9 @@ pub fn move_mouse_smooth(x: i32, y: i32) -> NativeResult {
         let _ = unsafe { GetCursorPos(&mut pt) };
         let steps = 8;
         for i in 1..=steps {
+            if CANCEL_INPUT.load(Ordering::SeqCst) {
+                return NativeResult::failure("Move cancelled mid-loop");
+            }
             // Logarithmic/ease-out curve via SendInput (no SetCursorPos teleport)
             let t = (i as f64) / (steps as f64);
             let ease = 1.0 - (1.0 - t).powi(2);
@@ -82,6 +96,47 @@ pub fn move_mouse_smooth(x: i32, y: i32) -> NativeResult {
     #[cfg(not(windows))]
     {
         let _ = (x, y);
+        NativeResult::failure("Not on Windows")
+    }
+}
+
+pub fn drag_mouse_smooth(x1: i32, y1: i32, x2: i32, y2: i32, steps: u32) -> NativeResult {
+    #[cfg(windows)]
+    {
+        clear_cancel_input();
+        let (sx, sy) = to_abs_coords(x1, y1);
+        if let Err(e) = send_mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, sx, sy, 0) {
+            return NativeResult::failure(e);
+        }
+        if let Err(e) = send_mouse(MOUSEEVENTF_LEFTDOWN, sx, sy, 0) {
+            return NativeResult::failure(e);
+        }
+        let n = steps.max(1);
+        let mut cancelled = false;
+        for i in 1..=n {
+            if CANCEL_INPUT.load(Ordering::SeqCst) {
+                cancelled = true;
+                break;
+            }
+            let t = (i as f64) / (n as f64);
+            let ix = (x1 as f64 + ((x2 - x1) as f64) * t).round() as i32;
+            let iy = (y1 as f64 + ((y2 - y1) as f64) * t).round() as i32;
+            let (nx, ny) = to_abs_coords(ix, iy);
+            let _ = send_mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, nx, ny, 0);
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+        let (ex, ey) = to_abs_coords(x2, y2);
+        let _ = send_mouse(MOUSEEVENTF_LEFTUP, ex, ey, 0);
+        if cancelled {
+            let _ = release_all_inputs();
+            NativeResult::failure("Drag cancelled mid-loop; released buttons")
+        } else {
+            NativeResult::success(format!("Dragged ({x1},{y1}) -> ({x2},{y2}) in {n} steps"), None)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (x1, y1, x2, y2, steps);
         NativeResult::failure("Not on Windows")
     }
 }
