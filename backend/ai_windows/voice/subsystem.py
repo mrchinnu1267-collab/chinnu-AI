@@ -52,7 +52,7 @@ def detect_language(text: str) -> str:
     if re.search(r"[\u0B80-\u0BFF]", text):
         return "ta"
     low = text.lower()
-    if any(w in low for w in ("cheyi", "chey", "telugu", "ela", "kavali", "chudu", "open cheyi")):
+    if any(w in low for w in ("cheyi", "chey", "telugu", "ela", "kavali", "chudu", "open cheyi", "avunu", "vaddu", "ledu")):
         return "te"
     if any(w in low for w in ("kholo", "chalao", "likho", "karo", "hindi", "kya", "kaise")):
         return "hi"
@@ -158,6 +158,11 @@ class ChinnuWakeListener:
         self._last_cmd_text: str = ""
         self._last_cmd_ts: float = 0.0
         self._turn_lock = threading.Lock()
+        self.pending_confirmation: Optional[dict[str, object]] = None
+        self.confirm_deadline: float = 0.0
+        self.confirm_attempts: int = 0
+        self._confirm_timer: Optional[threading.Timer] = None
+        self.on_confirm_reply: Optional[Callable[[str, bool, str], None]] = None
 
     def start(self) -> bool:
         if self._running:
@@ -303,18 +308,107 @@ class ChinnuWakeListener:
         self._last_cmd_ts = now
         self.on_command(cmd, lang)
 
+    _YES_WORDS = frozenset({
+        "yes", "yeah", "yep", "yup", "sure", "ok", "okay", "confirm",
+        "affirmative", "go ahead", "do it", "proceed", "correct",
+        "haan", "ha", "avunu", "houdu", "theek hai",
+    })
+    _NO_WORDS = frozenset({
+        "no", "nope", "nah", "cancel", "stop", "deny", "abort",
+        "don't", "dont", "forget it", "never mind", "nevermind",
+        "nahi", "nahin", "vaddu", "ledu",
+    })
+
+    @classmethod
+    def classify_yes_no(cls, text: str) -> str:
+        t = re.sub(r"[^\w\s']", " ", text.lower()).strip()
+        t = re.sub(r"\s+", " ", t)
+        if not t:
+            return "ambiguous"
+        if t in cls._YES_WORDS:
+            return "yes"
+        if t in cls._NO_WORDS:
+            return "no"
+        words = t.split()
+        if len(words) <= 3:
+            if words[0] in cls._YES_WORDS:
+                return "yes"
+            if words[0] in cls._NO_WORDS:
+                return "no"
+        return "ambiguous"
+
+    def set_pending_confirmation(
+        self,
+        step_id: str,
+        prompt: str,
+        timeout_s: float = 20.0,
+        on_timeout: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        self.clear_pending_confirmation()
+        self.pending_confirmation = {"step_id": step_id, "prompt": prompt}
+        self.confirm_deadline = time.time() + timeout_s
+        self.confirm_attempts = 0
+        if on_timeout is not None:
+            t = threading.Timer(timeout_s, self._on_confirm_timeout, args=(step_id, on_timeout))
+            t.daemon = True
+            t.start()
+            self._confirm_timer = t
+
+    def _on_confirm_timeout(self, step_id: str, on_timeout: Callable[[str], None]) -> None:
+        pc = self.pending_confirmation
+        if pc and pc.get("step_id") == step_id:
+            self.clear_pending_confirmation()
+            on_timeout(step_id)
+
+    def clear_pending_confirmation(self) -> None:
+        if self._confirm_timer is not None:
+            self._confirm_timer.cancel()
+            self._confirm_timer = None
+        self.pending_confirmation = None
+        self.confirm_deadline = 0.0
+        self.confirm_attempts = 0
+
     def _handle_utterance(self, text: str) -> None:
         lang = detect_language(text)
         now = time.time()
 
         matched_wake, cleaned = self._strip_wake_word(text)
         if matched_wake:
+            # Wake word interrupts any pending confirmation
+            if self.pending_confirmation is not None and self.on_confirm_reply is not None:
+                old_sid = str(self.pending_confirmation.get("step_id", ""))
+                self.clear_pending_confirmation()
+                if old_sid:
+                    self.on_confirm_reply(old_sid, False, lang)
             if not cleaned:
                 self.awaiting_command_until = now + 15.0
                 self.on_wake(lang)
                 return
             self.awaiting_command_until = 0.0
             self._dispatch_once(cleaned, lang)
+            return
+
+        # Confirmation turn bypasses wake word while awaiting_confirmation is active
+        if self.pending_confirmation is not None and now <= self.confirm_deadline:
+            sid = str(self.pending_confirmation.get("step_id", ""))
+            decision = self.classify_yes_no(text)
+            if decision == "yes":
+                self.clear_pending_confirmation()
+                if self.on_confirm_reply is not None and sid:
+                    self.on_confirm_reply(sid, True, lang)
+                return
+            if decision == "no":
+                self.clear_pending_confirmation()
+                if self.on_confirm_reply is not None and sid:
+                    self.on_confirm_reply(sid, False, lang)
+                return
+            self.confirm_attempts += 1
+            if self.confirm_attempts >= 2:
+                self.clear_pending_confirmation()
+                if self.on_confirm_reply is not None and sid:
+                    self.on_confirm_reply(sid, False, lang)
+            elif self.on_confirm_reply is not None and sid:
+                self.on_confirm_reply(f"REASK:{sid}", False, lang)
             return
 
         if now <= self.awaiting_command_until:

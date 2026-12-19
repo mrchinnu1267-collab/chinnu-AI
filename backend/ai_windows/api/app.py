@@ -119,16 +119,48 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
                         }
                         voice.speak(replies.get(lang, replies["en"]), lang=lang)
                     elif task.get("status") == "awaiting_confirm":
-                        voice.speak("Please confirm this action on screen.", lang="en")
+                        pending = next(
+                            (p for p in orchestrator.pending_confirmations.values() if p.get("task_id") == task.get("id")),
+                            None,
+                        )
+                        if pending and voice.wake_listener is not None:
+                            sid = str(pending["step_id"])
+                            reason = str(pending.get("reason") or "this action")
+                            prompt_msg = f"{reason}. Say yes to confirm, or no to cancel."
+                            voice.speak(prompt_msg, lang="en")
+                            voice.state = "awaiting_confirmation"
+
+                            def _on_timeout(expired_sid: str) -> None:
+                                orchestrator.resolve_confirmation(expired_sid, False)
+                                voice.speak("Cancelled, timed out.", lang="en")
+
+                            voice.wake_listener.set_pending_confirmation(sid, prompt_msg, timeout_s=20.0, on_timeout=_on_timeout)
+                        else:
+                            voice.speak("Please confirm this action on screen.", lang="en")
                     else:
-                        voice.speak("I could not complete that task.", lang="en")
+                        summary = str(task.get("result_summary") or "I could not complete that task.")
+                        voice.speak(summary, lang="en")
                 finally:
-                    if not voice.is_speaking:
+                    if not voice.is_speaking and voice.state != "awaiting_confirmation":
                         voice.state = "idle"
 
             asyncio.run_coroutine_threadsafe(_run_and_reply(), loop)
 
+        def _on_confirm_reply(step_id_or_reask: str, approved: bool, lang: str) -> None:
+            if step_id_or_reask.startswith("REASK:"):
+                voice.speak("Please say yes to confirm, or no to cancel.", lang="en")
+                return
+            res = orchestrator.resolve_confirmation(step_id_or_reask, approved)
+            if approved and res.get("ok"):
+                voice.speak("Confirmed and done.", lang=lang)
+            else:
+                voice.speak("Cancelled.", lang=lang)
+            if not voice.is_speaking:
+                voice.state = "idle"
+
         voice.start_wake_listener(_on_voice_cmd)
+        if voice.wake_listener is not None:
+            voice.wake_listener.on_confirm_reply = _on_confirm_reply
 
     @app.get("/health")
     def health() -> dict[str, Any]:
