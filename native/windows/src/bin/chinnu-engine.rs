@@ -201,7 +201,20 @@ fn handle(req: EngineRequest) -> EngineResponse {
             let x2 = req.params["x2"].as_i64().unwrap_or(0) as i32;
             let y2 = req.params["y2"].as_i64().unwrap_or(0) as i32;
             let steps = req.params["steps"].as_u64().unwrap_or(60) as u32;
-            ok_res(input::drag_mouse_smooth(x1, y1, x2, y2, steps))
+            let is_async = req.params["async"].as_bool().unwrap_or(false);
+            if is_async {
+                std::thread::spawn(move || {
+                    let _ = input::drag_mouse_smooth(x1, y1, x2, y2, steps);
+                });
+                EngineResponse {
+                    id: req.id,
+                    ok: true,
+                    message: "drag started".into(),
+                    data: Some(serde_json::json!({ "async": true, "steps": steps })),
+                }
+            } else {
+                ok_res(input::drag_mouse_smooth(x1, y1, x2, y2, steps))
+            }
         }
         "detect_environment" => {
             #[cfg(windows)]

@@ -342,7 +342,7 @@ class WindowsExecutor:
             return ExecutionOutcome(False, "WindowsExecutor requires win32", (time.perf_counter() - t0) * 1000.0)
 
         # Fast window guard (~1 ms): verify expected_window matches foreground OR its GA_ROOTOWNER (modal child)
-        if expected_window and cmd.action in {"press_key", "hotkey", "type_text", "click", "double_click", "right_click"}:
+        if expected_window and cmd.action in {"press", "press_key", "hotkey", "type", "type_text", "click", "double_click", "right_click"}:
             fg_title = self.get_active_window_title()
             matched = expected_window.lower() in fg_title.lower()
             if not matched and sys.platform == "win32":
