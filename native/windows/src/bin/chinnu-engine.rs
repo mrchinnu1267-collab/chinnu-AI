@@ -115,6 +115,7 @@ fn handle(req: EngineRequest) -> EngineResponse {
             let bitrate_bps = req.params["bitrate_bps"].as_u64().unwrap_or(3_000_000) as u32;
             let dump_path = req.params["dump_path"].as_str();
             let test_backpressure = req.params["test_backpressure"].as_bool().unwrap_or(false);
+            let use_gradient = req.params["use_gradient"].as_bool().unwrap_or(false);
             let rep = capture::h264_mft::benchmark_h264_mft(
                 width,
                 height,
@@ -123,6 +124,7 @@ fn handle(req: EngineRequest) -> EngineResponse {
                 bitrate_bps,
                 dump_path,
                 test_backpressure,
+                use_gradient,
             );
             EngineResponse {
                 id: req.id,

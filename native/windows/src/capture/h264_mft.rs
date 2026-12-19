@@ -13,9 +13,9 @@ use windows::{
             Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0},
             Direct3D11::{
                 D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-                ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor,
-                ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
-                ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET,
+                ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice,
+                ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+                ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET,
                 D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
                 D3D11_USAGE_DEFAULT, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
@@ -25,7 +25,11 @@ use windows::{
                 D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
                 D3D11_VPOV_DIMENSION_TEXTURE2D,
             },
-            Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
+            Dxgi::Common::{
+                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC,
+            },
         },
         Media::MediaFoundation::{
             eAVEncH264VProfile_Main, CODECAPI_AVEncCommonMeanBitRate,
@@ -35,7 +39,8 @@ use windows::{
             IMFSample, IMFTransform, METransformHaveOutput, METransformNeedInput,
             MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
             MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFShutdown, MFStartup,
-            MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+            MFNominalRange_16_235, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
+            MFVideoInterlace_Progressive, MFVideoTransferMatrix_BT709,
             MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
             MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH,
             MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
@@ -44,7 +49,8 @@ use windows::{
             MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_LOW_LATENCY, MF_MT_AVG_BITRATE,
             MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
             MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO,
-            MF_MT_SUBTYPE, MFSampleExtension_CleanPoint, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
+            MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX,
+            MFSampleExtension_CleanPoint, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
             MF_VERSION, MFSTARTUP_FULL,
         },
         System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED},
@@ -196,6 +202,18 @@ impl MftPipeline {
         let vp: ID3D11VideoProcessor = video_dev
             .CreateVideoProcessor(&vp_enum, 0)
             .map_err(|e| format!("CreateVideoProcessor failed: {e}"))?;
+
+        if let Ok(vc1) = video_ctx.cast::<ID3D11VideoContext1>() {
+            vc1.VideoProcessorSetStreamColorSpace1(
+                &vp,
+                0,
+                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            );
+            vc1.VideoProcessorSetOutputColorSpace1(
+                &vp,
+                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+            );
+        }
 
         let bgra_desc = D3D11_TEXTURE2D_DESC {
             Width: width,
@@ -389,6 +407,8 @@ impl MftPipeline {
                 let _ = out_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, aspect);
                 let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32);
                 let _ = out_type.SetUINT32(&MF_LOW_LATENCY, 1);
+                let _ = out_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+                let _ = out_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
 
                 if let Err(e) = mft.SetOutputType(0, &out_type, 0) {
                     attempts.push(H264Attempt {
@@ -407,6 +427,8 @@ impl MftPipeline {
                 let _ = in_type.SetUINT64(&MF_MT_FRAME_SIZE, frame_size);
                 let _ = in_type.SetUINT64(&MF_MT_FRAME_RATE, frame_rate);
                 let _ = in_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, aspect);
+                let _ = in_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+                let _ = in_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
 
                 if let Err(e) = mft.SetInputType(0, &in_type, 0) {
                     attempts.push(H264Attempt {
@@ -500,30 +522,45 @@ impl MftPipeline {
         }
     }
 
-    unsafe fn upload_colorbar_frame(&self, frame_index: u64) {
-        // Deterministic 8-bar SMPTE BGRA pattern shifted horizontally by frame_index * 8 px
-        let bars: [[u8; 4]; 8] = [
-            [235, 235, 235, 255], // White (B,G,R,A)
-            [16, 210, 210, 255],  // Yellow
-            [210, 210, 16, 255],  // Cyan
-            [16, 210, 16, 255],   // Green
-            [210, 16, 210, 255],  // Magenta
-            [16, 16, 210, 255],   // Red
-            [210, 16, 16, 255],   // Blue
-            [16, 16, 16, 255],    // Black
-        ];
+    unsafe fn upload_test_frame(&self, frame_index: u64, use_gradient: bool) {
         let w = self.width as usize;
         let h = self.height as usize;
-        let shift = ((frame_index as usize) * 8) % w.max(1);
-        let mut row = vec![0u8; w * 4];
-        for x in 0..w {
-            let sx = (x + shift) % w;
-            let bar = bars[(sx * 8) / w.max(1)];
-            row[x * 4..x * 4 + 4].copy_from_slice(&bar);
-        }
-        let mut full = Vec::with_capacity(w * h * 4);
-        for _ in 0..h {
-            full.extend_from_slice(&row);
+        let mut full = vec![0u8; w * h * 4];
+        if use_gradient {
+            for y in 0..h {
+                let g = ((y * 255) / h.max(1)) as u8;
+                for x in 0..w {
+                    let r = (((x + (frame_index as usize) * 4) % w.max(1)) * 255 / w.max(1)) as u8;
+                    let b = ((((w - 1 - x) + (frame_index as usize) * 2) % w.max(1)) * 255 / w.max(1)) as u8;
+                    let idx = (y * w + x) * 4;
+                    full[idx] = b;
+                    full[idx + 1] = g;
+                    full[idx + 2] = r;
+                    full[idx + 3] = 255;
+                }
+            }
+        } else {
+            // Deterministic 8-bar SMPTE BGRA pattern shifted horizontally by frame_index * 8 px
+            let bars: [[u8; 4]; 8] = [
+                [235, 235, 235, 255], // White (B,G,R,A)
+                [16, 210, 210, 255],  // Yellow
+                [210, 210, 16, 255],  // Cyan
+                [16, 210, 16, 255],   // Green
+                [210, 16, 210, 255],  // Magenta
+                [16, 16, 210, 255],   // Red
+                [210, 16, 16, 255],   // Blue
+                [16, 16, 16, 255],    // Black
+            ];
+            let shift = ((frame_index as usize) * 8) % w.max(1);
+            let mut row = vec![0u8; w * 4];
+            for x in 0..w {
+                let sx = (x + shift) % w;
+                let bar = bars[(sx * 8) / w.max(1)];
+                row[x * 4..x * 4 + 4].copy_from_slice(&bar);
+            }
+            for y in 0..h {
+                full[y * w * 4..(y + 1) * w * 4].copy_from_slice(&row);
+            }
         }
         self.d3d_context.UpdateSubresource(
             &self.bgra_tex,
@@ -600,9 +637,10 @@ impl MftPipeline {
     unsafe fn encode_frame(
         &self,
         frame_index: u64,
+        use_gradient: bool,
         mut dump_buf: Option<&mut Vec<u8>>,
     ) -> Result<(usize, bool, bool), String> {
-        self.upload_colorbar_frame(frame_index);
+        self.upload_test_frame(frame_index, use_gradient);
         self.convert_bgra_to_nv12_gpu()?;
 
         let dxgi_buf: IMFMediaBuffer =
@@ -711,7 +749,7 @@ impl MftPipeline {
 
     unsafe fn prewarm(&self) -> Result<(), String> {
         self.force_keyframe();
-        let _ = self.encode_frame(0, None)?;
+        let _ = self.encode_frame(0, false, None)?;
         let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
         self.pending_need_input.set(0);
         let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
@@ -757,6 +795,7 @@ pub fn benchmark_h264_mft(
     bitrate_bps: u32,
     dump_path: Option<&str>,
     test_backpressure: bool,
+    use_gradient: bool,
 ) -> H264BenchmarkReport {
     #[cfg(windows)]
     unsafe {
@@ -828,7 +867,7 @@ pub fn benchmark_h264_mft(
             } else {
                 None
             };
-            match pipe.encode_frame(i as u64, buf_opt) {
+            match pipe.encode_frame(i as u64, use_gradient, buf_opt) {
                 Ok((bytes, is_idr, dropped)) => {
                     let dt = t0.elapsed().as_secs_f64() * 1000.0;
                     times_ms.push(dt);
@@ -911,7 +950,7 @@ pub fn benchmark_h264_mft(
     }
     #[cfg(not(windows))]
     {
-        let _ = (width, height, fps, frames, bitrate_bps, dump_path, test_backpressure);
+        let _ = (width, height, fps, frames, bitrate_bps, dump_path, test_backpressure, use_gradient);
         H264BenchmarkReport {
             ok: false,
             width,

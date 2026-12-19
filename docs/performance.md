@@ -41,6 +41,9 @@
 - **GPU Encode Latency (GPU-resident NV12 loop, 60 frames):**
   - `1280x720 @ 30fps`: `bg_enc_p50_ms: 6.49 ms`, `p95: 13.45 ms`, `max: 16.42 ms`, `0` dropped frames, `first_frame_idr: true` (`effective_fps: 129.56` tight-loop throughput, bounded in production by 30 FPS capture + `METransformNeedInput`).
   - `1920x1080 @ 30fps`: `bg_enc_p50_ms: 7.77 ms`, `p95: 14.09 ms`, `max: 16.80 ms`, `0` dropped frames, `first_frame_idr: true` (`effective_fps: 111.39` tight-loop throughput).
-- **Bitstream Decode, Periodic IDR & Backpressure (Moving SMPTE Color-Bar + `UpdateSubresource`):**
-  - 60-frame 720p decode via PyAV/FFmpeg: **60/60 frames decoded**, `sps_pps_bytes: 45` (`MF_MT_MPEG_SEQUENCE_HEADER`), `h264_bitrate_kbps: 3001.62 kbps`, `avg_frame_bytes: 12,506.73 B`, PSNR `24.70 dB` (studio-range 4:2:0 color conversion on sharp 1-px SMPTE bar edges).
+- **Bitstream Decode, Color-Range Fix, Periodic IDR & Backpressure:**
+  - Color-range fix (`VideoProcessorSetStreamColorSpace1(RGB_FULL_G22_NONE_P709)` -> `VideoProcessorSetOutputColorSpace1(YCBCR_STUDIO_G22_LEFT_P709)` + `MF_MT_YUV_MATRIX = BT709` + `MF_MT_VIDEO_NOMINAL_RANGE = MFNominalRange_16_235`):
+    - 60-frame 720p smooth gradient decode via PyAV/FFmpeg: **60/60 frames decoded**, `h264_bitrate_kbps: 3001.62 kbps`, **PSNR `43.72 dB`** (`min: 43.50 dB`, `max: 44.53 dB`).
+    - 60-frame 720p SMPTE color-bar decode via PyAV/FFmpeg: **60/60 frames decoded**, `sps_pps_bytes: 45` (`MF_MT_MPEG_SEQUENCE_HEADER`), `avg_frame_bytes: 12,506.73 B`, **PSNR `47.02 dB`** (up from `24.70 dB` before color-range fix).
+  - **JPEG Model-Input Path PSNR:** `1280x720`, `quality=75`, `107,672 B` on live desktop UI/text -> **PSNR `34.95 dB`**.
   - 300-frame (10 s) 720p encode: `idr_count: 5`, **`idr_indices: [0, 60, 120, 180, 240]`** (exact 2.0 s cadence), `bg_enc_p50_ms: 10.99 ms`, `p95: 19.22 ms`, `backpressure_dropped: 1` (latest-frame-wins drop verified without `METransformNeedInput`).
