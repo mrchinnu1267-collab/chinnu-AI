@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::time::Instant;
 
 #[cfg(windows)]
@@ -42,8 +43,8 @@ use windows::{
             MF_E_NOTACCEPTING, MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT,
             MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_LOW_LATENCY, MF_MT_AVG_BITRATE,
             MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-            MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-            MFSampleExtension_CleanPoint, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
+            MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO,
+            MF_MT_SUBTYPE, MFSampleExtension_CleanPoint, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
             MF_VERSION, MFSTARTUP_FULL,
         },
         System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED},
@@ -70,15 +71,20 @@ pub struct H264BenchmarkReport {
     pub dropped_frames: u32,
     pub first_frame_idr: bool,
     pub idr_count: u32,
+    pub idr_indices: Vec<u32>,
+    pub sps_pps_bytes: usize,
     pub chosen_encoder: String,
     pub is_hardware_mft: bool,
     pub is_async_mft: bool,
     pub d3d11_video_processor_used: bool,
     pub total_bytes: u64,
+    pub h264_bitrate_kbps: f64,
+    pub avg_frame_bytes: f64,
     pub bg_enc_p50_ms: f64,
     pub bg_enc_p95_ms: f64,
     pub bg_enc_max_ms: f64,
     pub effective_fps: f64,
+    pub backpressure_dropped: u32,
     pub attempts: Vec<H264Attempt>,
     pub message: String,
 }
@@ -109,8 +115,9 @@ fn has_annex_b_idr(data: &[u8]) -> bool {
 
 #[cfg(windows)]
 struct MftPipeline {
-    d3d_device: ID3D11Device,
-    _d3d_context: ID3D11DeviceContext,
+    _d3d_device: ID3D11Device,
+    d3d_context: ID3D11DeviceContext,
+    bgra_tex: ID3D11Texture2D,
     video_ctx: ID3D11VideoContext,
     vp: ID3D11VideoProcessor,
     vp_in_view: ID3D11VideoProcessorInputView,
@@ -123,10 +130,11 @@ struct MftPipeline {
     chosen_name: String,
     width: u32,
     height: u32,
-    fps: u32,
+    _fps: u32,
     frame_duration_hns: i64,
     output_sample_size: u32,
     mft_provides_samples: bool,
+    sps_pps_bytes: usize,
     pending_need_input: std::cell::Cell<u32>,
 }
 
@@ -429,16 +437,31 @@ impl MftPipeline {
                 let mft_provides_samples = (out_info.dwFlags & 0x100) != 0; // MFT_OUTPUT_STREAM_PROVIDES_SAMPLES
                 let output_sample_size = out_info.cbSize.max((width * height) / 2);
 
+                let mut sps_pps_bytes = 0usize;
+                if let Ok(cur_out) = mft.GetOutputCurrentType(0) {
+                    let mut blob_ptr: *mut u8 = null_mut();
+                    let mut blob_len = 0u32;
+                    if cur_out
+                        .GetAllocatedBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut blob_ptr, &mut blob_len)
+                        .is_ok()
+                        && !blob_ptr.is_null()
+                    {
+                        sps_pps_bytes = blob_len as usize;
+                        CoTaskMemFree(Some(blob_ptr as *const _));
+                    }
+                }
+
                 attempts.push(H264Attempt {
                     encoder: name.clone(),
                     is_hardware: is_hw,
                     ok: true,
-                    detail: format!("Initialized (async={is_async})"),
+                    detail: format!("Initialized (async={is_async}, sps_pps_bytes={sps_pps_bytes})"),
                 });
 
                 chosen = Some(Self {
-                    d3d_device: d3d_device.clone(),
-                    _d3d_context: d3d_context.clone(),
+                    _d3d_device: d3d_device.clone(),
+                    d3d_context: d3d_context.clone(),
+                    bgra_tex: bgra_tex.clone(),
                     video_ctx: video_ctx.clone(),
                     vp: vp.clone(),
                     vp_in_view: vp_in_view.clone(),
@@ -451,10 +474,11 @@ impl MftPipeline {
                     chosen_name: name,
                     width,
                     height,
-                    fps,
+                    _fps: fps,
                     frame_duration_hns: 10_000_000i64 / (fps.max(1) as i64),
                     output_sample_size,
                     mft_provides_samples,
+                    sps_pps_bytes,
                     pending_need_input: std::cell::Cell::new(0),
                 });
                 break;
@@ -474,6 +498,41 @@ impl MftPipeline {
             use windows::core::VARIANT;
             let _ = codec_api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(true));
         }
+    }
+
+    unsafe fn upload_colorbar_frame(&self, frame_index: u64) {
+        // Deterministic 8-bar SMPTE BGRA pattern shifted horizontally by frame_index * 8 px
+        let bars: [[u8; 4]; 8] = [
+            [235, 235, 235, 255], // White (B,G,R,A)
+            [16, 210, 210, 255],  // Yellow
+            [210, 210, 16, 255],  // Cyan
+            [16, 210, 16, 255],   // Green
+            [210, 16, 210, 255],  // Magenta
+            [16, 16, 210, 255],   // Red
+            [210, 16, 16, 255],   // Blue
+            [16, 16, 16, 255],    // Black
+        ];
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let shift = ((frame_index as usize) * 8) % w.max(1);
+        let mut row = vec![0u8; w * 4];
+        for x in 0..w {
+            let sx = (x + shift) % w;
+            let bar = bars[(sx * 8) / w.max(1)];
+            row[x * 4..x * 4 + 4].copy_from_slice(&bar);
+        }
+        let mut full = Vec::with_capacity(w * h * 4);
+        for _ in 0..h {
+            full.extend_from_slice(&row);
+        }
+        self.d3d_context.UpdateSubresource(
+            &self.bgra_tex,
+            0,
+            None,
+            full.as_ptr() as *const std::ffi::c_void,
+            (w * 4) as u32,
+            0,
+        );
     }
 
     unsafe fn convert_bgra_to_nv12_gpu(&self) -> Result<(), String> {
@@ -500,6 +559,7 @@ impl MftPipeline {
         &self,
         wait_for_need_input_ms: u64,
         wait_for_output_ms: u64,
+        mut dump_buf: Option<&mut Vec<u8>>,
     ) -> Result<(usize, bool), String> {
         let ev_gen: IMFMediaEventGenerator = self
             .mft
@@ -517,7 +577,7 @@ impl MftPipeline {
                     if ev_type == METransformNeedInput.0 as u32 {
                         self.pending_need_input.set(self.pending_need_input.get() + 1);
                     } else if ev_type == METransformHaveOutput.0 as u32 {
-                        if let Ok((b, idr)) = self.pull_output_sample() {
+                        if let Ok((b, idr)) = self.pull_output_sample(dump_buf.as_deref_mut()) {
                             total_bytes += b;
                             is_idr |= idr;
                         }
@@ -540,7 +600,9 @@ impl MftPipeline {
     unsafe fn encode_frame(
         &self,
         frame_index: u64,
+        mut dump_buf: Option<&mut Vec<u8>>,
     ) -> Result<(usize, bool, bool), String> {
+        self.upload_colorbar_frame(frame_index);
         self.convert_bgra_to_nv12_gpu()?;
 
         let dxgi_buf: IMFMediaBuffer =
@@ -558,7 +620,7 @@ impl MftPipeline {
         let mut is_idr = false;
 
         if self.is_async {
-            let (b0, i0) = self.pump_async_events(50, 0)?;
+            let (b0, i0) = self.pump_async_events(50, 0, dump_buf.as_deref_mut())?;
             total_bytes += b0;
             is_idr |= i0;
             if self.pending_need_input.get() == 0 {
@@ -571,7 +633,7 @@ impl MftPipeline {
                 }
                 return Err(format!("ProcessInput failed: {e}"));
             }
-            let (b1, i1) = self.pump_async_events(0, 50)?;
+            let (b1, i1) = self.pump_async_events(0, 50, dump_buf)?;
             total_bytes += b1;
             is_idr |= i1;
         } else {
@@ -582,7 +644,7 @@ impl MftPipeline {
                 return Err(format!("ProcessInput failed: {e}"));
             }
             loop {
-                match self.pull_output_sample() {
+                match self.pull_output_sample(dump_buf.as_deref_mut()) {
                     Ok((bytes, idr)) => {
                         total_bytes += bytes;
                         is_idr |= idr;
@@ -595,7 +657,7 @@ impl MftPipeline {
         Ok((total_bytes, is_idr, false))
     }
 
-    unsafe fn pull_output_sample(&self) -> Result<(usize, bool), String> {
+    unsafe fn pull_output_sample(&self, dump_buf: Option<&mut Vec<u8>>) -> Result<(usize, bool), String> {
         let mut out_sample_opt = None;
         if !self.mft_provides_samples {
             let s = MFCreateSample().map_err(|e| format!("MFCreateSample(out): {e}"))?;
@@ -634,6 +696,9 @@ impl MftPipeline {
                 if buf.Lock(&mut ptr, None, Some(&mut cur_len)).is_ok() && !ptr.is_null() {
                     let slice = std::slice::from_raw_parts(ptr, cur_len as usize);
                     bytes = slice.len();
+                    if let Some(out) = dump_buf {
+                        out.extend_from_slice(slice);
+                    }
                     if !idr {
                         idr = has_annex_b_idr(slice);
                     }
@@ -646,11 +711,32 @@ impl MftPipeline {
 
     unsafe fn prewarm(&self) -> Result<(), String> {
         self.force_keyframe();
-        let _ = self.encode_frame(0)?;
+        let _ = self.encode_frame(0, None)?;
         let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
         self.pending_need_input.set(0);
         let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
         Ok(())
+    }
+
+    /// Exercises backpressure / latest-frame-wins drop policy by submitting a second
+    /// `ProcessInput` without draining `METransformNeedInput` (or triggering `MF_E_NOTACCEPTING`).
+    unsafe fn test_backpressure_drop(&self) -> u32 {
+        let mut dropped = 0u32;
+        if let Ok(dxgi_buf) = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &self.nv12_tex, 0, false) {
+            if let Ok(in_sample) = MFCreateSample() {
+                let _ = in_sample.AddBuffer(&dxgi_buf);
+                // Force pending_need_input to 0 without pumping METransformNeedInput -> drops immediately
+                self.pending_need_input.set(0);
+                if self.is_async && self.pending_need_input.get() == 0 {
+                    dropped += 1;
+                } else if let Err(e) = self.mft.ProcessInput(0, &in_sample, 0) {
+                    if e.code() == MF_E_NOTACCEPTING {
+                        dropped += 1;
+                    }
+                }
+            }
+        }
+        dropped
     }
 }
 
@@ -669,6 +755,8 @@ pub fn benchmark_h264_mft(
     fps: u32,
     frames: u32,
     bitrate_bps: u32,
+    dump_path: Option<&str>,
+    test_backpressure: bool,
 ) -> H264BenchmarkReport {
     #[cfg(windows)]
     unsafe {
@@ -693,15 +781,20 @@ pub fn benchmark_h264_mft(
                     dropped_frames: 0,
                     first_frame_idr: false,
                     idr_count: 0,
+                    idr_indices: vec![],
+                    sps_pps_bytes: 0,
                     chosen_encoder: "none".into(),
                     is_hardware_mft: false,
                     is_async_mft: false,
                     d3d11_video_processor_used: false,
                     total_bytes: 0,
+                    h264_bitrate_kbps: 0.0,
+                    avg_frame_bytes: 0.0,
                     bg_enc_p50_ms: 0.0,
                     bg_enc_p95_ms: 0.0,
                     bg_enc_max_ms: 0.0,
                     effective_fps: 0.0,
+                    backpressure_dropped: 0,
                     attempts,
                     message: e,
                 };
@@ -717,6 +810,12 @@ pub fn benchmark_h264_mft(
         let mut dropped_frames: u32 = 0;
         let mut first_frame_idr = false;
         let mut idr_count: u32 = 0;
+        let mut idr_indices: Vec<u32> = Vec::new();
+        let mut dump_buf: Vec<u8> = if dump_path.is_some() {
+            Vec::with_capacity((frames as usize) * 8192)
+        } else {
+            Vec::new()
+        };
 
         let bench_t0 = Instant::now();
         for i in 0..frames {
@@ -724,7 +823,12 @@ pub fn benchmark_h264_mft(
                 pipe.force_keyframe();
             }
             let t0 = Instant::now();
-            match pipe.encode_frame(i as u64) {
+            let buf_opt = if dump_path.is_some() {
+                Some(&mut dump_buf)
+            } else {
+                None
+            };
+            match pipe.encode_frame(i as u64, buf_opt) {
                 Ok((bytes, is_idr, dropped)) => {
                     let dt = t0.elapsed().as_secs_f64() * 1000.0;
                     times_ms.push(dt);
@@ -738,6 +842,7 @@ pub fn benchmark_h264_mft(
                         }
                         if is_idr {
                             idr_count += 1;
+                            idr_indices.push(i);
                         }
                     }
                 }
@@ -747,6 +852,30 @@ pub fn benchmark_h264_mft(
             }
         }
         let total_sec = bench_t0.elapsed().as_secs_f64().max(1e-6);
+
+        if let Some(path) = dump_path {
+            if let Ok(mut f) = std::fs::File::create(path) {
+                let _ = f.write_all(&dump_buf);
+            }
+        }
+
+        let backpressure_dropped = if test_backpressure {
+            pipe.test_backpressure_drop()
+        } else {
+            0
+        };
+
+        let stream_duration_s = (frames_encoded as f64) / (fps.max(1) as f64);
+        let h264_bitrate_kbps = if stream_duration_s > 0.0 {
+            ((total_bytes as f64 * 8.0) / 1000.0 / stream_duration_s * 100.0).round() / 100.0
+        } else {
+            0.0
+        };
+        let avg_frame_bytes = if frames_encoded > 0 {
+            ((total_bytes as f64 / frames_encoded as f64) * 100.0).round() / 100.0
+        } else {
+            0.0
+        };
 
         H264BenchmarkReport {
             ok: frames_encoded > 0,
@@ -759,15 +888,20 @@ pub fn benchmark_h264_mft(
             dropped_frames,
             first_frame_idr,
             idr_count,
+            idr_indices,
+            sps_pps_bytes: pipe.sps_pps_bytes,
             chosen_encoder: pipe.chosen_name.clone(),
             is_hardware_mft: pipe.is_hardware,
             is_async_mft: pipe.is_async,
             d3d11_video_processor_used: true,
             total_bytes,
+            h264_bitrate_kbps,
+            avg_frame_bytes,
             bg_enc_p50_ms: pct(&mut times_ms, 50.0),
             bg_enc_p95_ms: pct(&mut times_ms, 95.0),
             bg_enc_max_ms: (times_ms.iter().copied().fold(0.0, f64::max) * 100.0).round() / 100.0,
             effective_fps: ((frames_encoded as f64 / total_sec) * 100.0).round() / 100.0,
+            backpressure_dropped,
             attempts,
             message: format!(
                 "H.264 MFT '{}' (hw={}, async={}) encoded {}/{} frames at {}x{}",
@@ -777,7 +911,7 @@ pub fn benchmark_h264_mft(
     }
     #[cfg(not(windows))]
     {
-        let _ = (width, height, fps, frames, bitrate_bps);
+        let _ = (width, height, fps, frames, bitrate_bps, dump_path, test_backpressure);
         H264BenchmarkReport {
             ok: false,
             width,
@@ -789,15 +923,20 @@ pub fn benchmark_h264_mft(
             dropped_frames: 0,
             first_frame_idr: false,
             idr_count: 0,
+            idr_indices: vec![],
+            sps_pps_bytes: 0,
             chosen_encoder: "none".into(),
             is_hardware_mft: false,
             is_async_mft: false,
             d3d11_video_processor_used: false,
             total_bytes: 0,
+            h264_bitrate_kbps: 0.0,
+            avg_frame_bytes: 0.0,
             bg_enc_p50_ms: 0.0,
             bg_enc_p95_ms: 0.0,
             bg_enc_max_ms: 0.0,
             effective_fps: 0.0,
+            backpressure_dropped: 0,
             attempts: vec![],
             message: "Not on Windows".into(),
         }

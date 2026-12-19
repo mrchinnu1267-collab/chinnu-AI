@@ -19,3 +19,28 @@
 - **Rust GDI vs Python `mss`:** The Rust native sidecar (`59.89 ms` including NDJSON serialization) outperforms Python `mss` (`72.13 ms`), making it the preferred capture path for lower-latency frames.
 - **Local Pipeline Overhead:** Dedup, instant planning, safety gating, and Win32 takeover checks add `< 0.35 ms` total overhead before action dispatch.
 - **Pending Hardware Benchmarks:** WGC `FrameArrived` vs DXGI Desktop Duplication (DDA) sub-frame freshness delta and Interception kernel driver vs `SendInput` compatibility matrix require dedicated multi-GPU / anti-cheat target testing.
+
+
+## DirectComposition Overlay & Focus-Steal Verification (Measured on Real Desktop, 125% DPI)
+- **Pipeline:** `D3D11CreateDevice` -> `ID2D1DeviceContext` -> `DCompositionCreateDevice` -> `CreateTargetForHwnd` with `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST` + `SetLayeredWindowAttributes(LWA_ALPHA/255)` + `WM_DPICHANGED` (Per-Monitor v2).
+- **Guardian Card:** Separate activatable Tauri Host window (`apps/desktop/src/pages/AssistantPage.tsx`), never hosted on the non-activating overlay.
+- **5-App Focus-Steal Matrix (`AttachThreadInput` + `SendInput` click-through + `GetAncestor(GA_ROOT)`):**
+  - Win32 (Notepad), WinUI 3 (Settings), Chromium (Google Chrome), Electron (Antigravity IDE), Canvas (MS Paint): **5/5 `strict_pass: true`** (`hit_overlay: false`, `before_show == after_show == after_click`, `dpi: [120, 120]`).
+
+## WASAPI 10 ms Loopback + `libopus` 48 kbps (Measured on Real Hardware)
+- **Period Negotiation:** `48000 Hz`, `fundamental=480`, `range=[480, 480]`, `requested=480`, `actual=480` frames (`10.00 ms`, `opus_frame_ms=10.0`).
+- **Chromium Reference Clock Pattern:** Loopback `IAudioClient3` initialized with `IAudioClient::Initialize(LOOPBACK)` (without `EVENTCALLBACK`), driven by an event-driven reference render `IAudioClient3` (`InitializeSharedAudioStream(EVENTCALLBACK)`).
+- **RAW+LOOPBACK Driver Behavior:** `SetClientProperties(AUDCLNT_STREAMOPTIONS_RAW)` returns `S_OK`, and `Initialize(LOOPBACK)` returns `0x80070057 (E_INVALIDARG)` on this audio driver; the engine falls back cleanly to non-RAW loopback and logs the `HRESULT`.
+- **5.004 s Live Session (`audiopus` / static `libopus`, `48000 bps` target):**
+  - `ticks: 501`, `opus_packets_encoded: 501`, `opus_bytes_total: 30,587`, **`opus_bitrate_kbps: 48.9 kbps`** (10 ms frames carry ~20% framing overhead vs 20 ms frames).
+  - `opus_encode_p50_ms: 0.14 ms`, `p95: 0.79 ms`, `max: 1.39 ms`.
+  - `clock_cadence_p50_ms: 10.01 ms`, `p95: 11.65 ms`, `drops_over_50ms: 0`, `watchdog_triggered: false`.
+
+## Hardware H.264 Media Foundation MFT (Measured on Real GPU: `AMDh264Encoder`)
+- **Architecture (Case C Dual Output):** `ProviderAdapter.chat_completion` (`backend/ai_windows/providers/adapters.py`) remains JPEG/HTTP across all 9 model providers. The H.264 MFT pipeline (`native/windows/src/capture/h264_mft.rs`) is a benchmarked GPU encoder (`D3D11CreateDevice` + `ID3D11VideoProcessor` BGRA->NV12 + `MFCreateDXGIDeviceManager` + `MF_TRANSFORM_ASYNC_UNLOCK`); **no WebRTC consumer is wired yet**, so E2E scenarios currently exercise the JPEG/HTTP path.
+- **GPU Encode Latency (GPU-resident NV12 loop, 60 frames):**
+  - `1280x720 @ 30fps`: `bg_enc_p50_ms: 6.49 ms`, `p95: 13.45 ms`, `max: 16.42 ms`, `0` dropped frames, `first_frame_idr: true` (`effective_fps: 129.56` tight-loop throughput, bounded in production by 30 FPS capture + `METransformNeedInput`).
+  - `1920x1080 @ 30fps`: `bg_enc_p50_ms: 7.77 ms`, `p95: 14.09 ms`, `max: 16.80 ms`, `0` dropped frames, `first_frame_idr: true` (`effective_fps: 111.39` tight-loop throughput).
+- **Bitstream Decode, Periodic IDR & Backpressure (Moving SMPTE Color-Bar + `UpdateSubresource`):**
+  - 60-frame 720p decode via PyAV/FFmpeg: **60/60 frames decoded**, `sps_pps_bytes: 45` (`MF_MT_MPEG_SEQUENCE_HEADER`), `h264_bitrate_kbps: 3001.62 kbps`, `avg_frame_bytes: 12,506.73 B`, PSNR `24.70 dB` (studio-range 4:2:0 color conversion on sharp 1-px SMPTE bar edges).
+  - 300-frame (10 s) 720p encode: `idr_count: 5`, **`idr_indices: [0, 60, 120, 180, 240]`** (exact 2.0 s cadence), `bg_enc_p50_ms: 10.99 ms`, `p95: 19.22 ms`, `backpressure_dropped: 1` (latest-frame-wins drop verified without `METransformNeedInput`).
