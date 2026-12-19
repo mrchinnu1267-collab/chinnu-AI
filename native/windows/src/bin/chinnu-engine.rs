@@ -80,6 +80,13 @@ fn handle(req: EngineRequest) -> EngineResponse {
             data: serde_json::to_value(input::release_guard::check_modifiers()).ok(),
         },
         "verify_overlay" => ok_res(overlay::verify_click_through_overlay()),
+        "register_hotkey_check" => {
+            let id = req.params["id"].as_i64().unwrap_or(9001) as i32;
+            let modifiers = req.params["modifiers"].as_u64().unwrap_or(0x0007) as u32; // MOD_ALT|MOD_CONTROL|MOD_SHIFT
+            let vk = req.params["vk"].as_u64().unwrap_or(0x7B) as u32; // VK_F12
+            let fallback = req.params["allow_ll_hook_fallback"].as_bool().unwrap_or(false);
+            ok_res(input::register_hotkey_check(id, modifiers, vk, fallback))
+        }
         "verify_overlay_focus_steal" => {
             let x = req.params["x"].as_i64().unwrap_or(500) as i32;
             let y = req.params["y"].as_i64().unwrap_or(500) as i32;

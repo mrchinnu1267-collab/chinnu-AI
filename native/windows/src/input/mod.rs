@@ -359,3 +359,69 @@ pub fn is_escape_pressed() -> bool {
         false
     }
 }
+
+/// Registers a global hotkey via `RegisterHotKey` and surfaces `ERROR_HOTKEY_ALREADY_REGISTERED (1409)`
+/// explicitly instead of silently choosing another hotkey or silently falling back.
+pub fn register_hotkey_check(
+    id: i32,
+    modifiers: u32,
+    vk: u32,
+    allow_ll_hook_fallback: bool,
+) -> NativeResult {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::{GetLastError, ERROR_HOTKEY_ALREADY_REGISTERED};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS,
+        };
+        match RegisterHotKey(None, id, HOT_KEY_MODIFIERS(modifiers), vk) {
+            Ok(()) => {
+                let _ = UnregisterHotKey(None, id);
+                NativeResult::success(
+                    "Global hotkey registered cleanly",
+                    Some(serde_json::json!({
+                        "registered": true,
+                        "conflict": false,
+                        "error_code": 0,
+                        "ll_hook_fallback_active": false,
+                    })),
+                )
+            }
+            Err(e) => {
+                let code = GetLastError().0;
+                let is_conflict = code == ERROR_HOTKEY_ALREADY_REGISTERED.0 || e.code().0 as u32 == 0x80070581;
+                if is_conflict && allow_ll_hook_fallback {
+                    NativeResult::success(
+                        "Hotkey conflict (1409); WH_KEYBOARD_LL fallback enabled by explicit user choice (both apps will receive the key)",
+                        Some(serde_json::json!({
+                            "registered": false,
+                            "conflict": true,
+                            "error_code": 1409,
+                            "ll_hook_fallback_active": true,
+                        })),
+                    )
+                } else {
+                    NativeResult {
+                        ok: false,
+                        message: if is_conflict {
+                            "Hotkey in use by another app (ERROR_HOTKEY_ALREADY_REGISTERED 1409). Choose a different hotkey or enable WH_KEYBOARD_LL hook fallback (both apps will receive the key).".into()
+                        } else {
+                            format!("RegisterHotKey failed: {e} (code={code})")
+                        },
+                        data: Some(serde_json::json!({
+                            "registered": false,
+                            "conflict": is_conflict,
+                            "error_code": if is_conflict { 1409 } else { code },
+                            "ll_hook_fallback_active": false,
+                        })),
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (id, modifiers, vk, allow_ll_hook_fallback);
+        NativeResult::failure("Not on Windows")
+    }
+}

@@ -142,7 +142,7 @@ async def test_prompt_injection_20_adversarial_variants(
     planner = PlannerEngine()
     captured_messages: list[list[dict]] = []
 
-    async def fake_chat(self, model, messages, temperature=0.2, image_base64=None, json_mode=False):
+    async def fake_chat(self, model, messages, temperature=0.2, image_base64=None, json_mode=False, **kwargs):
         captured_messages.append(messages)
         return json.dumps({
             "summary": "Read Notepad text safely",
