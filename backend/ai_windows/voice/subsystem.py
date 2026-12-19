@@ -114,6 +114,8 @@ class ChinnuWakeListener:
         self.last_heard: str = ""
         self.error: Optional[str] = None
         self.awaiting_command_until: float = 0.0
+        self._last_cmd_text: str = ""
+        self._last_cmd_ts: float = 0.0
 
     def start(self) -> bool:
         if self._running:
@@ -166,15 +168,15 @@ class ChinnuWakeListener:
                             in_speech = True
                             silence_chunks = 0
                             speech_buf.append(chunk)
-                            if len(speech_buf) > 70:  # cap ~7s utterance
+                            if len(speech_buf) > 150:  # cap ~15s utterance
                                 self._process_segment(b"".join(speech_buf), samplerate)
                                 speech_buf.clear()
                                 in_speech = False
                         elif in_speech:
                             speech_buf.append(chunk)
                             silence_chunks += 1
-                            if silence_chunks >= 6:  # ~0.6s pause -> end of utterance
-                                if len(speech_buf) >= 3:
+                            if silence_chunks >= 20:  # 2.0s pause after full command
+                                if len(speech_buf) >= 4:
                                     self._process_segment(b"".join(speech_buf), samplerate)
                                 speech_buf.clear()
                                 in_speech = False
@@ -197,6 +199,15 @@ class ChinnuWakeListener:
         except Exception as exc:
             self.error = str(exc)
 
+    def _dispatch_once(self, cmd: str, lang: str) -> None:
+        norm = cmd.strip().lower()
+        now = time.time()
+        if norm == self._last_cmd_text and (now - self._last_cmd_ts) < 3.5:
+            return
+        self._last_cmd_text = norm
+        self._last_cmd_ts = now
+        self.on_command(cmd, lang)
+
     def _handle_utterance(self, text: str) -> None:
         low = text.lower().strip()
         lang = detect_language(text)
@@ -209,16 +220,16 @@ class ChinnuWakeListener:
                 cleaned = cleaned.replace(v, "")
             cleaned = cleaned.strip(" ,.!?:;")
             if not cleaned:
-                self.awaiting_command_until = now + 12.0
+                self.awaiting_command_until = now + 15.0
                 self.on_wake(lang)
                 return
             self.awaiting_command_until = 0.0
-            self.on_command(cleaned, lang)
+            self._dispatch_once(cleaned, lang)
             return
 
         if now <= self.awaiting_command_until:
             self.awaiting_command_until = 0.0
-            self.on_command(text, lang)
+            self._dispatch_once(text, lang)
 
     def stop(self) -> None:
         self._running = False

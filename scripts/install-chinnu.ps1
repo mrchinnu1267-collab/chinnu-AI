@@ -1,4 +1,4 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $launcher = Join-Path $root "scripts\launch-chinnu.ps1"
 $icon = Join-Path $root "apps\desktop\src-tauri\icons\icon.ico"
@@ -22,10 +22,11 @@ foreach ($lnkPath in @((Join-Path $desktopPath "Chinnu AI.lnk"), $startMenuPath)
     Write-Host "Installed shortcut: $lnkPath"
 }
 
+$watchdog = Join-Path $root "scripts\chinnu-watchdog.ps1"
 $bgSc = $wsh.CreateShortcut($startupPath)
-$bgSc.TargetPath = $pyExe
-$bgSc.Arguments = "-m ai_windows.cli serve"
-$bgSc.WorkingDirectory = (Join-Path $root "backend")
+$bgSc.TargetPath = "powershell.exe"
+$bgSc.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$watchdog`""
+$bgSc.WorkingDirectory = $root
 $bgSc.WindowStyle = 7
 if (Test-Path $icon) {
     $bgSc.IconLocation = $icon

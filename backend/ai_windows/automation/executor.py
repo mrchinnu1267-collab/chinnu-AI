@@ -126,14 +126,28 @@ class WindowsExecutor:
         if cmd.action == "launch_app" and cmd.target:
             import os
             try:
-                if cmd.target.startswith(("ms-", "http://", "https://")):
+                if cmd.target.startswith(("ms-", "http://", "https://")) or cmd.target.lower().endswith(".lnk"):
                     os.startfile(cmd.target)  # type: ignore[attr-defined]
                 else:
                     subprocess.Popen([cmd.target], shell=False)
             except FileNotFoundError:
-                # Fallback to Windows ShellExecute (resolves Start Menu / App Paths)
-                os.startfile(cmd.target)  # type: ignore[attr-defined]
+                try:
+                    os.startfile(cmd.target)  # type: ignore[attr-defined]
+                except OSError:
+                    # Fallback to Chrome search if not an installed desktop app
+                    import urllib.parse
+                    url = f"https://www.google.com/search?q={urllib.parse.quote_plus(cmd.target)}"
+                    webbrowser.open(url)
+                    return f"Desktop app '{cmd.target}' not found; opened in browser ({url})"
             return f"Launched application '{cmd.target}'"
+
+        if cmd.action == "close_window" and cmd.target:
+            name = cmd.target.strip().lower()
+            exe = name if name.endswith(".exe") else f"{name}.exe"
+            res = subprocess.run(["taskkill", "/IM", exe], capture_output=True, text=True)
+            if res.returncode == 0:
+                return f"Closed application '{exe}'"
+            return f"Could not close '{exe}': {res.stderr.strip()}"
 
         if cmd.action == "open_url" and cmd.target:
             if not cmd.target.startswith(("http://", "https://")):
@@ -165,8 +179,13 @@ class WindowsExecutor:
             kl = k.lower()
             if kl in vk_map:
                 vks.append(vk_map[kl])
-            elif len(kl) == 1 and kl.isalnum():
-                vks.append(ord(kl.upper()))
+            elif len(kl) == 1 and (kl.isalnum() or kl in {"/", "."}):
+                if kl == "/":
+                    vks.append(0xBF)  # VK_OEM_2 ('/')
+                elif kl == ".":
+                    vks.append(0xBE)  # VK_OEM_PERIOD
+                else:
+                    vks.append(ord(kl.upper()))
         for vk in vks:
             user32.keybd_event(vk, 0, 0, 0)
         for vk in reversed(vks):

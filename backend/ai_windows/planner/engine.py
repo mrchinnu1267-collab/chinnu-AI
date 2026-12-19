@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import difflib
 import json
+import os
 import re
 import urllib.parse
 import uuid
+from pathlib import Path
 from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
@@ -49,7 +51,34 @@ class PlanResult(BaseModel):
 
 
 class PlannerEngine:
-    """AI Planner with 1ms instant grammar, deterministic Windows workflows, and structured LLM planning."""
+    """AI Planner with 1ms instant grammar, desktop-app-first discovery, and structured LLM planning."""
+
+    def __init__(self) -> None:
+        self.active_context: str = ""
+        self._desktop_apps_cache: Optional[dict[str, str]] = None
+
+    def discover_desktop_apps(self) -> dict[str, str]:
+        if self._desktop_apps_cache is not None:
+            return self._desktop_apps_cache
+        apps: dict[str, str] = {}
+        roots = [
+            Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+            Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+            Path.home() / "Desktop",
+            Path.home() / "OneDrive" / "Desktop",
+        ]
+        for root in roots:
+            if not root.exists():
+                continue
+            try:
+                for p in root.rglob("*.lnk"):
+                    name = p.stem.lower().strip()
+                    if name and "uninstall" not in name:
+                        apps.setdefault(name, str(p))
+            except Exception:
+                pass
+        self._desktop_apps_cache = apps
+        return apps
 
     APP_MAP = {
         "chrome": "chrome.exe",
@@ -149,32 +178,75 @@ class PlannerEngine:
                     used_instant=True,
                 )
 
-        # YouTube multi-step workflow: open youtube + search + optional play
+        # Close commands: "close tab", "close window", "close <app>"
+        if low in {"close tab", "close this tab"}:
+            return PlanResult(summary="Close tab", commands=[StructuredCommand(action="hotkey", keys=["ctrl", "w"], reason="Close active tab")], used_instant=True)
+        if low in {"close window", "close this window", "close app"}:
+            return PlanResult(summary="Close window", commands=[StructuredCommand(action="hotkey", keys=["alt", "f4"], reason="Close active window")], used_instant=True)
+        m_close = re.match(r"^close\s+([a-zA-Z0-9_.\- ]+)$", text, re.I)
+        if m_close:
+            target_app = m_close.group(1).strip()
+            return PlanResult(
+                summary=f"Close {target_app}",
+                commands=[StructuredCommand(action="close_window", target=target_app, reason=f"Close {target_app}")],
+                used_instant=True,
+            )
+
+        # Play it / play video in active YouTube tab
+        if low in {"play", "play it", "play video", "play the video", "play first video"}:
+            return PlanResult(
+                summary="Play video",
+                commands=[StructuredCommand(action="click", x=330, y=310, coord_space="norm1000", reason="Click top video to play")],
+                used_instant=True,
+            )
+
+        # Incremental YouTube: "open youtube" (single tab), or "search X" inside active YouTube
+        if low in {"open youtube", "youtube"}:
+            self.active_context = "youtube"
+            return PlanResult(
+                summary="Open YouTube",
+                commands=[StructuredCommand(action="open_url", target="https://www.youtube.com", reason="Open YouTube in single tab")],
+                used_instant=True,
+            )
+
         if "youtube" in low:
+            self.active_context = "youtube"
             q_match = re.search(r"search(?:\s+for)?\s+(.+?)(?:\s+(?:then|and)\s+(?:play|open|click|watch)|$)", text, re.I)
             query = q_match.group(1).strip() if q_match else ""
             wants_play = any(w in low for w in ("play", "watch", "open the", "first", "recent", "popular"))
             if query:
                 encoded = urllib.parse.quote_plus(query)
-                # sp=CAM%253D sorts by view count / popularity on YouTube
                 url = f"https://www.youtube.com/results?search_query={encoded}"
                 if "popular" in low:
                     url += "&sp=CAM%253D"
-                cmds = [
-                    StructuredCommand(action="open_url", target=url, reason=f"Open YouTube search for '{query}'"),
-                ]
+                cmds = [StructuredCommand(action="open_url", target=url, reason=f"Open YouTube search for '{query}'")]
                 if wants_play:
                     cmds.extend([
                         StructuredCommand(action="wait", duration_ms=3500, reason="Wait for YouTube search results to load"),
-                        StructuredCommand(action="click", x=330, y=310, coord_space="norm1000", reason="Click the top matching YouTube video result"),
+                        StructuredCommand(action="click", x=330, y=310, coord_space="norm1000", reason="Click top YouTube video"),
                     ])
-                return PlanResult(summary=f"YouTube: search '{query}'" + (" and play top result" if wants_play else ""), commands=cmds, used_instant=True)
-            else:
-                return PlanResult(
-                    summary="Open YouTube",
-                    commands=[StructuredCommand(action="open_url", target="https://www.youtube.com", reason="Open YouTube in browser")],
-                    used_instant=True,
-                )
+                return PlanResult(summary=f"YouTube: search '{query}'" + (" and play" if wants_play else ""), commands=cmds, used_instant=True)
+            return PlanResult(
+                summary="Open YouTube",
+                commands=[StructuredCommand(action="open_url", target="https://www.youtube.com", reason="Open YouTube")],
+                used_instant=True,
+            )
+
+        # Incremental "search <anything>" when already in YouTube -> search in the SAME tab
+        m_plain_search = re.match(r"^search(?:\s+for)?\s+(.+)$", text, re.I)
+        if m_plain_search and self.active_context == "youtube" and not any(s in low for s in ("google", "amazon", "flipkart", "wikipedia")):
+            q = m_plain_search.group(1).strip()
+            return PlanResult(
+                summary=f"Search '{q}' on YouTube (same tab)",
+                commands=[
+                    StructuredCommand(action="press", key="/", reason="Focus YouTube search box"),
+                    StructuredCommand(action="wait", duration_ms=250, reason="Wait for search box focus"),
+                    StructuredCommand(action="hotkey", keys=["ctrl", "a"], reason="Select existing search text"),
+                    StructuredCommand(action="type", text=q, reason=f"Type '{q}'"),
+                    StructuredCommand(action="press", key="enter", reason="Submit YouTube search"),
+                ],
+                used_instant=True,
+            )
 
         # Site-specific search: "search <query> on/in amazon/flipkart/youtube/google"
         m_site_search = re.search(
@@ -255,6 +327,26 @@ class PlannerEngine:
         m_open = re.match(r"^(?:open|launch|start)\s+([a-zA-Z0-9_.\- ]+)$", text, re.I)
         if m_open:
             app_key = m_open.group(1).strip().lower()
+            # 1st Preference: Built-in Desktop Apps & Installed Start Menu / Desktop Shortcuts
+            target = self.APP_MAP.get(app_key)
+            if not target:
+                close_app = difflib.get_close_matches(app_key, self.APP_MAP.keys(), n=1, cutoff=0.72)
+                if close_app:
+                    target = self.APP_MAP[close_app[0]]
+            if not target:
+                desktop_apps = self.discover_desktop_apps()
+                target = desktop_apps.get(app_key)
+                if not target:
+                    close_desk = difflib.get_close_matches(app_key, desktop_apps.keys(), n=1, cutoff=0.75)
+                    if close_desk:
+                        target = desktop_apps[close_desk[0]]
+            if target:
+                return PlanResult(
+                    summary=f"Launch desktop app: {app_key}",
+                    commands=[StructuredCommand(action="launch_app", target=target, reason=f"Open desktop application '{app_key}'")],
+                    used_instant=True,
+                )
+            # 2nd Preference: Open in Chrome if not found as a desktop app
             web_url = self.WEB_APP_MAP.get(app_key)
             if not web_url:
                 close_web = difflib.get_close_matches(app_key, self.WEB_APP_MAP.keys(), n=1, cutoff=0.72)
@@ -262,22 +354,11 @@ class PlannerEngine:
                     web_url = self.WEB_APP_MAP[close_web[0]]
             if web_url:
                 return PlanResult(
-                    summary=f"Open {app_key}",
-                    commands=[StructuredCommand(action="open_url", target=web_url, reason=f"Open {app_key} in browser")],
+                    summary=f"Open {app_key} in Chrome",
+                    commands=[StructuredCommand(action="open_url", target=web_url, reason=f"Open {app_key} in Chrome")],
                     used_instant=True,
                 )
-            target = self.APP_MAP.get(app_key)
-            if not target:
-                close_app = difflib.get_close_matches(app_key, self.APP_MAP.keys(), n=1, cutoff=0.72)
-                if close_app:
-                    target = self.APP_MAP[close_app[0]]
-            if target:
-                return PlanResult(
-                    summary=f"Launch {app_key}",
-                    commands=[StructuredCommand(action="launch_app", target=target, reason=f"Open {app_key}")],
-                    used_instant=True,
-                )
-            # Universal fallback: try launching via Windows shell
+            # Final fallback: try Windows shell first, or search in Chrome
             return PlanResult(
                 summary=f"Launch {app_key}",
                 commands=[StructuredCommand(action="launch_app", target=app_key, reason=f"Launch '{app_key}' via Windows")],
