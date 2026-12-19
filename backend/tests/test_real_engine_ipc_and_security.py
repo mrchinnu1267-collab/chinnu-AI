@@ -216,3 +216,17 @@ def test_wake_word_privacy_surface_real(tmp_path: Path) -> None:
     assert not sv_path.exists()
     assert sv.is_enrolled is False
     assert sv.verify(pcm).enrolled is False
+
+
+def test_fts5_memory_store_and_retention(tmp_path: Path) -> None:
+    from ai_windows.storage.db import Database
+
+    db = Database(tmp_path / "mem.db")
+    n1 = db.add_memory_note("summary", "Opened Notepad and typed quarterly budget", retention_days=30)
+    n2 = db.add_memory_note("preference", "User prefers dark theme in VS Code", retention_days=None)
+    hits = db.search_memory_notes("budget")
+    assert len(hits) == 1 and hits[0]["id"] == n1["id"]
+    hits_pref = db.search_memory_notes("VS")
+    assert len(hits_pref) == 1 and hits_pref[0]["id"] == n2["id"]
+    db.delete_memory_note(n2["id"])
+    assert db.search_memory_notes("VS") == []

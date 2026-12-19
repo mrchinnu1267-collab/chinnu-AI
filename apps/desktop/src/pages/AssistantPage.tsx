@@ -80,8 +80,21 @@ export function AssistantPage() {
       </div>
 
       {pendingConfirms.length > 0 && (
-        <div className="card" style={{ borderColor: "var(--warning)", background: "rgba(202, 80, 16, 0.08)" }}>
-          <div style={{ fontWeight: 700, marginBottom: 8 }}>Action Confirmation Required</div>
+        <div
+          className="card"
+          role="alertdialog"
+          aria-labelledby="guardian-card-title"
+          aria-live="assertive"
+          style={{ borderColor: "var(--warning)", background: "rgba(202, 80, 16, 0.08)" }}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              pendingConfirms.forEach((c) => void resolveConfirm(c.step_id, false));
+            }
+          }}
+        >
+          <div id="guardian-card-title" style={{ fontWeight: 700, marginBottom: 8 }}>
+            Action Confirmation Required
+          </div>
           {pendingConfirms.map((c) => (
             <div key={c.step_id} className="between" style={{ padding: "6px 0" }}>
               <div>
@@ -89,11 +102,19 @@ export function AssistantPage() {
                 <div className="muted">{c.reason}</div>
               </div>
               <div className="row">
-                <button className="btn btn-primary" onClick={() => resolveConfirm(c.step_id, true)}>
+                <button
+                  className="btn btn-primary"
+                  aria-label={`Approve ${String(c.command.action)}: ${c.reason}`}
+                  onClick={() => resolveConfirm(c.step_id, true)}
+                >
                   <Check size={14} /> Approve
                 </button>
-                <button className="btn btn-danger" onClick={() => resolveConfirm(c.step_id, false)}>
-                  <X size={14} /> Reject
+                <button
+                  className="btn btn-danger"
+                  aria-label={`Deny ${String(c.command.action)}: ${c.reason}`}
+                  onClick={() => resolveConfirm(c.step_id, false)}
+                >
+                  <X size={14} /> Deny
                 </button>
               </div>
             </div>

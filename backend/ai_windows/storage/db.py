@@ -124,7 +124,22 @@ MIGRATIONS: list[tuple[int, str]] = [
             updated_at REAL NOT NULL
         );
         """,
-    )
+    ),
+    (
+        2,
+        """
+        CREATE TABLE IF NOT EXISTS memory_notes (
+            id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            content TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            expires_at REAL
+        );
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS memory_notes_fts
+        USING fts5(note_id UNINDEXED, kind UNINDEXED, content);
+        """,
+    ),
 ]
 
 
@@ -475,3 +490,55 @@ class Database:
         self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._migrate()
+
+    # --- FTS5 Memory Store (§11 MVP) ---
+
+    def add_memory_note(
+        self,
+        kind: str,
+        content: str,
+        retention_days: Optional[int] = 30,
+    ) -> dict[str, Any]:
+        nid = f"mem_{uuid.uuid4().hex[:10]}"
+        now = time.time()
+        expires_at = (now + retention_days * 86400.0) if (kind == "summary" and retention_days is not None) else None
+        self._conn.execute(
+            "INSERT INTO memory_notes (id, kind, content, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
+            (nid, kind, content, now, expires_at),
+        )
+        self._conn.execute(
+            "INSERT INTO memory_notes_fts (note_id, kind, content) VALUES (?, ?, ?)",
+            (nid, kind, content),
+        )
+        self._conn.commit()
+        return {"id": nid, "kind": kind, "content": content, "created_at": now, "expires_at": expires_at}
+
+    def search_memory_notes(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
+        now = time.time()
+        rows = self._conn.execute(
+            """
+            SELECT m.id, m.kind, m.content, m.created_at, m.expires_at
+            FROM memory_notes_fts f
+            JOIN memory_notes m ON m.id = f.note_id
+            WHERE memory_notes_fts MATCH ? AND (m.expires_at IS NULL OR m.expires_at > ?)
+            ORDER BY rank
+            LIMIT ?
+            """,
+            (query, now, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_memory_note(self, note_id: str) -> None:
+        self._conn.execute("DELETE FROM memory_notes WHERE id = ?", (note_id,))
+        self._conn.execute("DELETE FROM memory_notes_fts WHERE note_id = ?", (note_id,))
+        self._conn.commit()
+
+    def purge_expired_memories(self) -> int:
+        now = time.time()
+        expired = self._conn.execute(
+            "SELECT id FROM memory_notes WHERE expires_at IS NOT NULL AND expires_at <= ?",
+            (now,),
+        ).fetchall()
+        for row in expired:
+            self.delete_memory_note(row["id"])
+        return len(expired)

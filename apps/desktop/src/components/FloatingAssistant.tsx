@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { motion, AnimatePresence } from "framer-motion";
+import { motion, AnimatePresence, useReducedMotion } from "framer-motion";
 import { Maximize2, Mic, MicOff, Minimize2, Send, Square } from "lucide-react";
 import { api } from "../services/api";
 import { useAppStore } from "../stores/useAppStore";
@@ -7,6 +7,7 @@ import { VoiceOrb, type VoiceOrbState } from "./VoiceOrb";
 
 export function FloatingAssistant() {
   const { mode, busy, sendInstruction, triggerEmergencyStop, health } = useAppStore();
+  const prefersReducedMotion = useReducedMotion();
   const [expanded, setExpanded] = useState(false);
   const [listening, setListening] = useState(true);
   const [voiceState, setVoiceState] = useState<VoiceOrbState>("idle");
@@ -53,10 +54,13 @@ export function FloatingAssistant() {
     <motion.div
       drag
       dragMomentum={false}
+      role="region"
+      aria-label="Chinnu capsule"
+      tabIndex={0}
       className="floating-assistant"
-      initial={{ opacity: 0, y: 24, scale: 0.95 }}
-      animate={{ opacity: 1, y: 0, scale: 1 }}
-      transition={{ type: "spring", stiffness: 320, damping: 26 }}
+      initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 24, scale: 0.95 }}
+      animate={prefersReducedMotion ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }}
+      transition={prefersReducedMotion ? { duration: 0.15 } : { type: "spring", stiffness: 320, damping: 26 }}
       style={{ width: expanded ? 370 : "auto", padding: expanded ? 14 : "8px 14px" }}
     >
       <div className="between" style={{ gap: 10 }}>
@@ -73,6 +77,8 @@ export function FloatingAssistant() {
             className={`btn ${listening ? "btn-primary" : ""}`}
             style={{ padding: "5px 9px" }}
             onClick={toggleMic}
+            aria-label="Toggle Hey Chinnu Wake Listener"
+            aria-pressed={listening}
             title="Toggle Hey Chinnu Wake Listener"
           >
             {listening ? <Mic size={13} /> : <MicOff size={13} />}
@@ -81,6 +87,7 @@ export function FloatingAssistant() {
             className="btn btn-danger"
             style={{ padding: "5px 9px" }}
             onClick={triggerEmergencyStop}
+            aria-label="Stop"
             title="Emergency Stop"
           >
             <Square size={12} />
@@ -89,6 +96,8 @@ export function FloatingAssistant() {
             className="btn"
             style={{ padding: "5px 9px" }}
             onClick={() => setExpanded((v) => !v)}
+            aria-label={expanded ? "Collapse Assistant" : "Expand Assistant"}
+            aria-expanded={expanded}
             title={expanded ? "Compact Mode" : "Expand Assistant"}
           >
             {expanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}

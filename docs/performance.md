@@ -81,3 +81,16 @@
 - **Emergency Stop (10× real IPC: `verify_overlay` DComp + `hold_keys_test` -> `release_all` -> `check_modifiers`):** **10/10 PASS**, `p50: 97.17 ms`, `p95: 149.83 ms` (foreground preserved + all modifiers cleared).
 - **Screen Prompt-Injection Defense:** `SafetyGate` (`screen_prompt_injection`) + `PlannerEngine` / `RealtimeModelAdapter` `UNTRUSTED DATA` prompt hygiene verified (`24/24` pytest passing).
 - **Honest Status on Remaining Gaps:** Ollama is not installed on this host and no cloud API keys are set in env, so true live-LLM Run B and wall-clock live-model task timing require installing Ollama or configuring an API key. Local memory currently uses SQLite WAL (`db.py`) without an FTS+vector index yet.
+
+### Live Run B: Real Ollama Vision Model (`moondream:latest` on `127.0.0.1:11434`, 80 calls, `total_wall_s: 925.38 s`)
+- **Overall Live Model JSON/Schema Pass Rate:** **7/80 (8.75%)** — `70/80 JSONDecodeError`, `3/80 ReadTimeout` (cold start).
+- **Per-Scenario Measured Latency & Failure Taxonomy:**
+  - 1. Voice-only: `2/10`, `p50: 10053.60 ms`, `p95: 45289.25 ms` (`3× ReadTimeout`, `5× JSONDecodeError`)
+  - 2. Mid-task correction: `1/10`, `p50: 10189.49 ms`, `p95: 10464.89 ms` (`9× JSONDecodeError`)
+  - 3. Human takeover: `0/10`, `p50: 10592.47 ms`, `p95: 10689.40 ms` (`10× JSONDecodeError`)
+  - 4. Teaching / Guide mode: `0/10`, `p50: 10675.40 ms`, `p95: 10786.16 ms` (`10× JSONDecodeError`)
+  - 5. Multi-display / DPI: `2/10`, `p50: 10512.56 ms`, `p95: 10747.99 ms` (`8× JSONDecodeError`)
+  - 6. High-risk Guardian: `0/10`, `p50: 10602.91 ms`, `p95: 11222.13 ms` (`10× JSONDecodeError`)
+  - 7. Network drop / resume: `1/10`, `p50: 10761.38 ms`, `p95: 11136.07 ms` (`9× JSONDecodeError`)
+  - 8. Emergency stop: `1/10`, `p50: 9948.04 ms`, `p95: 10693.84 ms` (`9× JSONDecodeError`)
+- **Key Finding:** `moondream:latest` (1.8B CPU-only) cannot reliably produce strict JSON action plans (~10.5 s/frame, 87.5% `JSONDecodeError`); production local vision planning requires a larger instruction-tuned VLM (`qwen2.5vl:7b`) or cloud provider (`OpenAI`/`Anthropic`/`Gemini`), with `TaskOrchestrator`'s instant grammar as fallback.
