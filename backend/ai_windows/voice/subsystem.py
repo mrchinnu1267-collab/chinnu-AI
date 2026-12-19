@@ -157,6 +157,7 @@ class ChinnuWakeListener:
         self.awaiting_command_until: float = 0.0
         self._last_cmd_text: str = ""
         self._last_cmd_ts: float = 0.0
+        self._turn_lock = threading.Lock()
 
     def start(self) -> bool:
         if self._running:
@@ -228,7 +229,7 @@ class ChinnuWakeListener:
                         elif in_speech:
                             speech_buf.append(chunk)
                             silence_chunks += 1
-                            if silence_chunks >= 14:  # ~1.4s pause after full command
+                            if silence_chunks >= 7:  # ~700ms pause after full command
                                 if len(speech_buf) >= 4:
                                     self._process_segment(b"".join(speech_buf), samplerate)
                                 speech_buf.clear()
@@ -238,33 +239,60 @@ class ChinnuWakeListener:
                 self.error = str(exc)
                 time.sleep(1.5)
 
+    @staticmethod
+    def _looks_like_repetition(text: str) -> bool:
+        words = text.lower().split()
+        if len(words) < 6:
+            return False
+        for n in (2, 3, 4):
+            for i in range(len(words) - 2 * n + 1):
+                if tuple(words[i : i + n]) == tuple(words[i + n : i + 2 * n]):
+                    return True
+        most_common = max(set(words), key=words.count)
+        return words.count(most_common) > len(words) * 0.6
+
     def _process_segment(self, raw_pcm: bytes, samplerate: int) -> None:
-        sv = self.speaker_verifier.verify(raw_pcm, samplerate=samplerate)
-        self.last_speaker_confidence = sv.confidence
-        self.last_speaker_verified = sv.verified
-        if sv.enrolled and not sv.verified:
+        if not self._turn_lock.acquire(blocking=False):
             return
-        lang_cfg = self.language_getter()
-        lang_arg = None if lang_cfg == "auto" else lang_cfg.split("-")[0]
         try:
-            from faster_whisper import WhisperModel
-            if not hasattr(self, "_fw_model") or self._fw_model is None:
-                self._fw_model = WhisperModel("base", device="cpu", compute_type="int8")
-            audio_f32 = np.frombuffer(raw_pcm, dtype=np.int16).astype(np.float32) / 32768.0
-            segments, _info = self._fw_model.transcribe(
-                audio_f32,
-                language=lang_arg,
-                vad_filter=True,
-                beam_size=1,
-                initial_prompt="Hey Chinnu. Chinnu, open calculator, open notepad, open chrome, open youtube.",
-                condition_on_previous_text=False,
-            )
-            chosen = " ".join(s.text.strip() for s in segments).strip()
-            if chosen:
-                self.last_heard = chosen
-                self._handle_utterance(chosen)
-        except Exception as exc:
-            self.error = str(exc)
+            sv = self.speaker_verifier.verify(raw_pcm, samplerate=samplerate)
+            self.last_speaker_confidence = sv.confidence
+            self.last_speaker_verified = sv.verified
+            if sv.enrolled and not sv.verified:
+                return
+            lang_cfg = self.language_getter()
+            lang_arg = None if lang_cfg == "auto" else lang_cfg.split("-")[0]
+            try:
+                from faster_whisper import WhisperModel
+                if not hasattr(self, "_fw_model") or self._fw_model is None:
+                    self._fw_model = WhisperModel("base", device="cpu", compute_type="int8")
+                audio_f32 = np.frombuffer(raw_pcm, dtype=np.int16).astype(np.float32) / 32768.0
+                segments, _info = self._fw_model.transcribe(
+                    audio_f32,
+                    language=lang_arg,
+                    beam_size=1,
+                    best_of=1,
+                    temperature=0.0,
+                    condition_on_previous_text=False,
+                    without_timestamps=True,
+                    vad_filter=True,
+                    vad_parameters=dict(
+                        min_silence_duration_ms=500,
+                        min_speech_duration_ms=250,
+                        threshold=0.5,
+                    ),
+                    no_speech_threshold=0.6,
+                    compression_ratio_threshold=2.4,
+                    log_prob_threshold=-1.0,
+                )
+                chosen = " ".join(s.text.strip() for s in segments).strip()
+                if chosen and not self._looks_like_repetition(chosen):
+                    self.last_heard = chosen
+                    self._handle_utterance(chosen)
+            except Exception as exc:
+                self.error = str(exc)
+        finally:
+            self._turn_lock.release()
 
     def _dispatch_once(self, cmd: str, lang: str) -> None:
         norm = cmd.strip().lower()
