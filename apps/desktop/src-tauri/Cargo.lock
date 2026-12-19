@@ -18,20 +18,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ai-windows-desktop"
-version = "0.1.0"
-dependencies = [
- "ai-windows-native",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tauri-plugin-dialog",
- "tauri-plugin-global-shortcut",
- "tauri-plugin-notification",
-]
-
-[[package]]
 name = "ai-windows-native"
 version = "0.1.0"
 dependencies = [
@@ -476,6 +462,20 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "rand_core",
+]
+
+[[package]]
+name = "chinnu-desktop"
+version = "0.1.0"
+dependencies = [
+ "ai-windows-native",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-dialog",
+ "tauri-plugin-global-shortcut",
+ "tauri-plugin-notification",
 ]
 
 [[package]]

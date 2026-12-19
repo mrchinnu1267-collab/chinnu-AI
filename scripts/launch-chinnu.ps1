@@ -18,7 +18,7 @@ if (-not $uiUp) {
 }
 
 # Prefer native Rust Tauri executable if built
-$nativeExe = Join-Path $root "apps\desktop\src-tauri\target\release\ai-windows-desktop.exe"
+$nativeExe = Join-Path $root "apps\desktop\src-tauri\target\release\chinnu-desktop.exe"
 if (Test-Path $nativeExe) {
     Start-Process -FilePath $nativeExe
     exit 0
