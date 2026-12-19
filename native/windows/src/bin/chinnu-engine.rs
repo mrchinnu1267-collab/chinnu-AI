@@ -106,6 +106,17 @@ fn handle(req: EngineRequest) -> EngineResponse {
             ok_res(input::type_text(text))
         }
         "release_all" => ok_res(input::release_all_inputs()),
+        "hold_keys_test" => {
+            let keys: Vec<String> = req.params["keys"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            ok_res(input::hold_keys_for_test(&keys))
+        }
+        "hold_mouse_test" => ok_res(input::hold_mouse_left_for_test()),
+        "trigger_panic_test" => {
+            panic!("Simulated engine panic during held-key test");
+        }
         "list_windows" => EngineResponse {
             id: req.id,
             ok: true,
@@ -148,6 +159,9 @@ fn handle(req: EngineRequest) -> EngineResponse {
 }
 
 fn main() {
+    std::panic::set_hook(Box::new(|_| {
+        let _ = input::release_all_inputs();
+    }));
     let expected_token = std::env::var("AI_WINDOWS_ENGINE_TOKEN").unwrap_or_default();
     let stdin = io::stdin();
     let mut stdout = io::stdout();

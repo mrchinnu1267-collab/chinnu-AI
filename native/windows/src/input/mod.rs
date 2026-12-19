@@ -302,6 +302,53 @@ pub fn release_all_inputs() -> NativeResult {
     }
 }
 
+pub fn hold_keys_for_test(keys: &[String]) -> NativeResult {
+    #[cfg(windows)]
+    {
+        let mut inputs = Vec::new();
+        for k in keys {
+            if let Some(vk) = parse_vk(k) {
+                inputs.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: vk,
+                            wScan: 0,
+                            dwFlags: KEYBD_EVENT_FLAGS(0),
+                            time: 0,
+                            dwExtraInfo: 0x4149_5749,
+                        },
+                    },
+                });
+            }
+        }
+        if inputs.is_empty() {
+            return NativeResult::failure("No valid keys");
+        }
+        unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        NativeResult::success(format!("Held {:?}", keys), None)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = keys;
+        NativeResult::failure("Not on Windows")
+    }
+}
+
+pub fn hold_mouse_left_for_test() -> NativeResult {
+    #[cfg(windows)]
+    {
+        match send_mouse(MOUSEEVENTF_LEFTDOWN, 0, 0, 0) {
+            Ok(_) => NativeResult::success("Held left mouse button", None),
+            Err(e) => NativeResult::failure(e),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        NativeResult::failure("Not on Windows")
+    }
+}
+
 pub fn is_escape_pressed() -> bool {
     #[cfg(windows)]
     {

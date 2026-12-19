@@ -53,6 +53,17 @@ class WindowsExecutor:
             return (0, 0)
 
     @staticmethod
+    def release_all_inputs_win32() -> None:
+        """Host-side safety net: releases all modifiers and mouse buttons if engine dies."""
+        if sys.platform != "win32":
+            return
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        for flag in (0x0004, 0x0010, 0x0040):  # LEFTUP, RIGHTUP, MIDDLEUP
+            user32.mouse_event(flag, 0, 0, 0, 0)
+        for vk in (0x11, 0x10, 0x12, 0x5B):  # CTRL, SHIFT, ALT, LWIN
+            user32.keybd_event(vk, 0, 2, 0)
+
+    @staticmethod
     def _move_smooth_sendinput(target_x: int, target_y: int) -> None:
         """Logarithmic/ease-out cursor motion using SendInput (avoids SetCursorPos teleport)."""
         user32 = ctypes.windll.user32  # type: ignore[attr-defined]
