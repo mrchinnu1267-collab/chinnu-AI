@@ -108,3 +108,21 @@
   - 7. Network drop / resume: `2/5`, `p50: 9707.24 ms`, `p95: 9764.93 ms` (`3× JSONDecodeError`)
   - 8. Emergency stop: `5/5`, `p50: 1147.11 ms`, `p95: 1738.91 ms`
 - **Target Architecture Decision (Option C — Hybrid):** Because HTTP vision planning takes `~1.08 s` even at `100% GPU` (above the `300 ms` per-frame budget), Chinnu AI uses **Option C (Hybrid)**: plan once (`~1.08 s`), execute deterministic UIA/`SendInput` steps in `chinnu-engine.exe` (`< 10 ms/step`), and verify at key checkpoints (2–3 model calls per task), with `RealtimeModelAdapter` ready for streaming cloud endpoints.
+
+### Live Run B Diagnostic (`keep_alive=-1`, `num_predict=256`, `RTX 3050 4GB VRAM`, `8×5 = 40` calls, `total_wall_s: 33.22 s`)
+- **GPU & VRAM Check:** `ollama 0.40.24`, `NVIDIA GeForce RTX 3050 Laptop GPU` (`4.0 GB` dedicated VRAM) + `AMD Radeon(TM) Graphics` (`512 MB`). `moondream:latest` (`1.2 GB`) runs `100% GPU`; `qwen2.5vl:7b` (~5 GB) exceeds 4 GB VRAM and was skipped to avoid CPU spill.
+- **Pass Rate & Latency (`37/40 = 92.5%`):**
+  - 1. Voice-only: `5/5`, `p50: 685.50 ms`, `p95: 1186.50 ms`
+  - 2. Mid-task correction: `5/5`, `p50: 717.86 ms`, `p95: 772.57 ms`
+  - 3. Human takeover: `5/5`, `p50: 758.81 ms`, `p95: 808.60 ms`
+  - 4. Teaching / Guide mode: `5/5`, `p50: 774.53 ms`, `p95: 803.96 ms`
+  - 5. Multi-display / DPI: `5/5`, `p50: 733.50 ms`, `p95: 765.06 ms`
+  - 6. High-risk Guardian: `3/5`, `p50: 787.24 ms`, `p95: 2018.56 ms` (`2× json_decode_error`)
+  - 7. Network drop / resume: `5/5`, `p50: 731.10 ms`, `p95: 755.62 ms`
+  - 8. Emergency stop: `4/5`, `p50: 767.12 ms`, `p95: 1752.74 ms` (`1× json_decode_error`)
+- **Failure Split:** `0× timeout`, `0× pydantic_validation_error`, `3× json_decode_error` (caused by `num_predict=256` truncating an unterminated `"summary"` string).
+
+### What Option C Means (Honest Scope & `RealtimeModelAdapter` Status)
+- **Verified:** Deterministic state machine & 80/80 Replay Run A, `chinnu-engine.exe` NDJSON IPC (human takeover `3.83 ms`, emergency stop `97.17 ms`), DComp 5-app click-through overlay, WASAPI 10 ms + `libopus` 48.9 kbps, GPU H.264 MFT (43.7–47.0 dB PSNR), 20-variant non-circular provenance defense, DPAPI voiceprint, FTS5 memory store, and `moondream+Option C` at `92.5%` schema-valid JSON (`p50: 685–787 ms`).
+- **Not Verified / Not Claimed:** `<= 300 ms` real-time per-frame perception, mid-task visual re-planning during a fixed multi-step plan, or live cloud API (`Gemini 2.0 Flash` / `Claude Haiku` / `GPT-4o-mini`) accuracy.
+- **`RealtimeModelAdapter` Status:** Currently unused in the Option C HTTP-hybrid path; reserved for future Option B streaming cloud adapters (OpenAI Realtime / Gemini Live).
