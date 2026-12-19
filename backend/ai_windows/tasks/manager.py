@@ -1,0 +1,251 @@
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+from ai_windows.automation.executor import WindowsExecutor
+from ai_windows.decisions.engine import DecisionEngine
+from ai_windows.planner.engine import PlannerEngine, StructuredCommand
+from ai_windows.providers.adapters import ProviderAdapter, resolve_api_key
+from ai_windows.safety.gate import SafetyGate
+from ai_windows.storage.db import Database
+from ai_windows.vision.observer import ScreenObserver
+
+
+@dataclass
+class LatencyMetrics:
+    capture_ms: float = 0.0
+    inference_ms: float = 0.0
+    safety_ms: float = 0.0
+    dispatch_ms: float = 0.0
+    total_ms: float = 0.0
+    history: list[dict[str, float]] = field(default_factory=list)
+
+    def record(self) -> None:
+        self.history.append({
+            "capture_ms": round(self.capture_ms, 2),
+            "inference_ms": round(self.inference_ms, 2),
+            "safety_ms": round(self.safety_ms, 2),
+            "dispatch_ms": round(self.dispatch_ms, 2),
+            "total_ms": round(self.total_ms, 2),
+        })
+        if len(self.history) > 100:
+            self.history = self.history[-100:]
+
+
+class TaskOrchestrator:
+    """Coordinates ScreenObserver -> PlannerEngine -> SafetyGate -> WindowsExecutor -> SQLite."""
+
+    def __init__(
+        self,
+        db: Database,
+        safety: SafetyGate,
+        observer: ScreenObserver,
+        planner: PlannerEngine,
+        decider: DecisionEngine,
+        executor: WindowsExecutor,
+    ) -> None:
+        self.db = db
+        self.safety = safety
+        self.observer = observer
+        self.planner = planner
+        self.decider = decider
+        self.executor = executor
+        self.metrics = LatencyMetrics()
+        self.pending_confirmations: dict[str, dict[str, Any]] = {}
+        self.active_task_id: Optional[str] = None
+        self.active_tasks: set[str] = set()
+        self.paused = False
+
+    async def enqueue_instruction(
+        self,
+        instruction: str,
+        mode: Optional[str] = None,
+        priority: int = 1,
+        elements: Optional[list[dict[str, Any]]] = None,
+        active_window: str = "",
+    ) -> dict[str, Any]:
+        """Accepts concurrent instructions even while another task is running."""
+        import asyncio
+        task_coro = self.run_instruction(
+            instruction=instruction,
+            mode=mode,
+            priority=priority,
+            elements=elements,
+            active_window=active_window,
+        )
+        bg = asyncio.create_task(task_coro)
+        # Return immediately with queued acknowledgement if another task is active; otherwise await
+        if self.active_tasks:
+            return {"queued": True, "active_count": len(self.active_tasks), "instruction": instruction}
+        return await bg
+
+    def _get_adapter(self, provider_id: str) -> Optional[ProviderAdapter]:
+        no_cloud = self.db.get_setting("no_cloud", "false") == "true"
+        providers = {p["id"]: p for p in self.db.list_providers()}
+        p = providers.get(provider_id)
+        if not p or not p["enabled"]:
+            return None
+        if no_cloud and not p["is_local"]:
+            return None
+        key = resolve_api_key(provider_id)
+        if not p["is_local"] and not key:
+            return None
+        return ProviderAdapter(p["id"], p["kind"], p["base_url"], api_key=key, is_local=p["is_local"])
+
+    async def run_instruction(
+        self,
+        instruction: str,
+        mode: Optional[str] = None,
+        priority: int = 1,
+        elements: Optional[list[dict[str, Any]]] = None,
+        active_window: str = "",
+    ) -> dict[str, Any]:
+        t_start = time.perf_counter()
+        active_mode = mode or self.db.get_setting("mode", "dry-run")
+
+        models = {m["role"]: m for m in self.db.get_model_configs()}
+        planner_cfg = models.get("planner", {"provider_id": "ollama", "model_name": "llama3.2-vision", "temperature": 0.2})
+        adapter = self._get_adapter(planner_cfg["provider_id"])
+
+        task = self.db.create_task(
+            instruction=instruction,
+            mode=active_mode,
+            priority=priority,
+            provider_id=planner_cfg["provider_id"],
+            model_name=planner_cfg["model_name"],
+        )
+        task_id = task["id"]
+        self.active_task_id = task_id
+        self.active_tasks.add(task_id)
+        self.db.update_task(task_id, status="active", started_at=time.time())
+        self.db.log_event("task.started", f"Started task in {active_mode} mode", task_id=task_id)
+
+        # 1. Capture screen
+        t_cap = time.perf_counter()
+        frame = self.observer.capture_once()
+        self.metrics.capture_ms = (time.perf_counter() - t_cap) * 1000.0
+
+        # 2. Plan (with graceful fallback to offline planner if provider is unreachable)
+        t_inf = time.perf_counter()
+        try:
+            plan = await self.planner.plan(
+                instruction=instruction,
+                mode=active_mode,
+                elements=elements or [],
+                active_window=active_window,
+                image_base64=frame.jpeg_base64 if (frame and adapter) else None,
+                adapter=adapter,
+                model=planner_cfg["model_name"] if adapter else None,
+                temperature=float(planner_cfg.get("temperature", 0.2)),
+            )
+        except Exception as exc:
+            self.db.log_event("provider.fallback", f"Provider unreachable ({exc}); using offline planner", task_id=task_id)
+            plan = await self.planner.plan(
+                instruction=instruction,
+                mode=active_mode,
+                elements=elements or [],
+                active_window=active_window,
+                adapter=None,
+                model=None,
+            )
+        self.metrics.inference_ms = (time.perf_counter() - t_inf) * 1000.0
+
+        # 3. Safety Gate + Execute each step
+        step_results: list[str] = []
+        awaiting_confirm = False
+        for idx, cmd in enumerate(plan.commands):
+            if self.safety.emergency_stopped:
+                self.db.update_task(task_id, status="cancelled", result_summary="Emergency stopped", finished_at=time.time())
+                self.db.log_event("task.cancelled", "Emergency stop triggered", task_id=task_id)
+                self.active_task_id = None
+                return self.db.get_task(task_id)  # type: ignore
+
+            t_saf = time.perf_counter()
+            verdict = self.safety.evaluate(
+                action=cmd.action,
+                target=cmd.target,
+                text=cmd.text,
+                keys=cmd.keys,
+                active_window=active_window,
+                mode=active_mode,
+            )
+            self.metrics.safety_ms = (time.perf_counter() - t_saf) * 1000.0
+
+            if verdict.verdict == "deny":
+                self.db.add_task_step(
+                    task_id, idx, cmd.action, cmd.target, cmd.model_dump(), "deny", "failed", verdict.reason
+                )
+                self.db.log_event("safety.denied", verdict.reason, task_id=task_id)
+                step_results.append(f"DENIED: {verdict.reason}")
+                continue
+
+            if verdict.verdict == "confirm" and active_mode != "dry-run":
+                step_id = self.db.add_task_step(
+                    task_id, idx, cmd.action, cmd.target, cmd.model_dump(), "confirm", "awaiting_confirm", verdict.reason
+                )
+                self.pending_confirmations[step_id] = {
+                    "step_id": step_id,
+                    "task_id": task_id,
+                    "command": cmd.model_dump(),
+                    "reason": verdict.reason,
+                    "mode": active_mode,
+                }
+                awaiting_confirm = True
+                self.db.update_task(task_id, status="awaiting_confirm", result_summary=f"Awaiting confirmation: {verdict.reason}")
+                break
+
+            t_disp = time.perf_counter()
+            outcome = self.executor.execute(cmd, mode=active_mode)
+            self.metrics.dispatch_ms = (time.perf_counter() - t_disp) * 1000.0
+
+            self.db.add_task_step(
+                task_id,
+                idx,
+                cmd.action,
+                cmd.target,
+                cmd.model_dump(),
+                verdict.verdict,
+                "completed" if outcome.ok else "failed",
+                outcome.message,
+                outcome.latency_ms,
+            )
+            step_results.append(outcome.message)
+
+        self.metrics.total_ms = (time.perf_counter() - t_start) * 1000.0
+        self.metrics.record()
+
+        if not awaiting_confirm:
+            self.db.update_task(
+                task_id,
+                status="completed",
+                result_summary=" | ".join(step_results) if step_results else plan.summary,
+                finished_at=time.time(),
+            )
+            self.db.log_event("task.completed", plan.summary, task_id=task_id)
+            self.active_tasks.discard(task_id)
+            self.active_task_id = None
+
+        return self.db.get_task(task_id)  # type: ignore
+
+    def resolve_confirmation(self, step_id: str, approved: bool) -> dict[str, Any]:
+        pending = self.pending_confirmations.pop(step_id, None)
+        if not pending:
+            return {"ok": False, "message": "Confirmation not found or already resolved"}
+        task_id = pending["task_id"]
+        if not approved:
+            self.db.update_task(task_id, status="cancelled", result_summary="User rejected action", finished_at=time.time())
+            self.db.log_event("confirm.rejected", pending["reason"], task_id=task_id)
+            return {"ok": True, "approved": False, "task": self.db.get_task(task_id)}
+
+        cmd = StructuredCommand.model_validate(pending["command"])
+        outcome = self.executor.execute(cmd, mode=pending["mode"])
+        self.db.update_task(
+            task_id,
+            status="completed" if outcome.ok else "failed",
+            result_summary=outcome.message,
+            finished_at=time.time(),
+        )
+        self.db.log_event("confirm.approved", outcome.message, task_id=task_id)
+        return {"ok": True, "approved": True, "outcome": outcome.message, "task": self.db.get_task(task_id)}

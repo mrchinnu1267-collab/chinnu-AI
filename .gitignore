@@ -1,0 +1,23 @@
+# Python
+backend/.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.egg-info/
+
+# Node / Frontend
+apps/desktop/node_modules/
+apps/desktop/dist/
+
+# Rust / Tauri
+native/windows/target/
+apps/desktop/src-tauri/target/
+
+# Local data & secrets
+.env
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+Thumbs.db

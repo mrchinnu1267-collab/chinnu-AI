@@ -1,0 +1,360 @@
+from __future__ import annotations
+
+import difflib
+import json
+import re
+import urllib.parse
+import uuid
+from typing import Any, Literal, Optional
+
+from pydantic import BaseModel, Field
+
+from ai_windows.providers.adapters import ProviderAdapter
+
+
+ActionKind = Literal[
+    "move", "click", "double_click", "right_click", "middle_click",
+    "drag", "scroll", "hold_mouse", "release_mouse",
+    "type", "press", "hotkey", "hold_key", "release_key",
+    "focus_window", "launch_app", "close_window", "minimize_window", "maximize_window",
+    "open_url", "uia_invoke", "uia_set_value", "uia_select", "uia_focus",
+    "wait", "inspect", "say", "guide_point", "guide_arrow", "guide_circle", "guide_highlight",
+    "done", "fail",
+]
+
+
+class StructuredCommand(BaseModel):
+    cmd_id: str = Field(default_factory=lambda: f"cmd_{uuid.uuid4().hex[:8]}")
+    action: ActionKind
+    element_id: Optional[int] = None
+    x: Optional[float] = None
+    y: Optional[float] = None
+    x2: Optional[float] = None
+    y2: Optional[float] = None
+    dx: Optional[float] = None
+    dy: Optional[float] = None
+    text: Optional[str] = None
+    key: Optional[str] = None
+    keys: Optional[list[str]] = None
+    target: Optional[str] = None
+    reason: Optional[str] = None
+    duration_ms: Optional[int] = None
+    coord_space: Literal["pixels", "norm1000"] = "pixels"
+
+
+class PlanResult(BaseModel):
+    summary: str
+    commands: list[StructuredCommand]
+    used_instant: bool = False
+
+
+class PlannerEngine:
+    """AI Planner with 1ms instant grammar, deterministic Windows workflows, and structured LLM planning."""
+
+    APP_MAP = {
+        "chrome": "chrome.exe",
+        "google chrome": "chrome.exe",
+        "edge": "msedge.exe",
+        "microsoft edge": "msedge.exe",
+        "notepad": "notepad.exe",
+        "calc": "calc.exe",
+        "calculator": "calc.exe",
+        "paint": "mspaint.exe",
+        "mspaint": "mspaint.exe",
+        "explorer": "explorer.exe",
+        "file explorer": "explorer.exe",
+        "vs code": "code",
+        "vscode": "code",
+        "excel": "excel.exe",
+        "powerpoint": "powerpnt.exe",
+        "word": "winword.exe",
+        "cmd": "cmd.exe",
+        "powershell": "powershell.exe",
+        "terminal": "wt.exe",
+        "settings": "ms-settings:",
+        "windows settings": "ms-settings:",
+        "microsoft store": "ms-windows-store:",
+        "store": "ms-windows-store:",
+        "task manager": "taskmgr.exe",
+        "control panel": "control.exe",
+        "snipping tool": "snippingtool.exe",
+        "discord": "discord",
+        "spotify app": "spotify",
+        "vlc": "vlc.exe",
+        "firefox": "firefox.exe",
+        "brave": "brave.exe",
+        "obs": "obs64.exe",
+    }
+
+    WEB_APP_MAP = {
+        "chatgpt": "https://chatgpt.com",
+        "chat gpt": "https://chatgpt.com",
+        "openai": "https://chatgpt.com",
+        "gemini": "https://gemini.google.com",
+        "claude": "https://claude.ai",
+        "google": "https://www.google.com",
+        "gmail": "https://mail.google.com",
+        "github": "https://github.com",
+        "whatsapp": "https://web.whatsapp.com",
+        "spotify": "https://open.spotify.com",
+        "netflix": "https://www.netflix.com",
+        "amazon": "https://www.amazon.in",
+        "flipkart": "https://www.flipkart.com",
+        "hotstar": "https://www.hotstar.com",
+        "prime video": "https://www.primevideo.com",
+        "wikipedia": "https://www.wikipedia.org",
+        "reddit": "https://www.reddit.com",
+        "twitter": "https://x.com",
+        "x": "https://x.com",
+        "maps": "https://maps.google.com",
+        "google maps": "https://maps.google.com",
+        "google drive": "https://drive.google.com",
+        "canva": "https://www.canva.com",
+        "figma": "https://www.figma.com",
+        "instagram": "https://www.instagram.com",
+        "linkedin": "https://www.linkedin.com",
+        "youtube": "https://www.youtube.com",
+    }
+
+    @staticmethod
+    def _normalize_multilingual(text: str) -> str:
+        # Strip wake word prefixes ("Chinnu", "Hey Chinnu")
+        cleaned = re.sub(r"^(?:hey\s+)?(?:chinnu|chinna|cheenu)[\s,.:!-]*", "", text.strip(), flags=re.I)
+        # Normalize common Telugu / Hindi / Tamil transliterated verbs to English intents
+        replacements = [
+            (r"\bopen\s+cheyi\b|\bopen\s+chey\b|\bteruvu\b|\bkholo\b|\bkhol\b", "open"),
+            (r"\bsearch\s+cheyi\b|\bsearch\s+chey\b|\bkhojo\b|\bdhoondo\b", "search"),
+            (r"\bplay\s+cheyi\b|\bplay\s+chey\b|\bchalao\b", "play"),
+            (r"\btype\s+cheyi\b|\btype\s+chey\b|\blikho\b", "type"),
+            (r"\byoutube\s+lo\b|\byoutube\s+me\b", "youtube"),
+            (r"\bchrome\s+lo\b|\bchrome\s+me\b", "chrome"),
+        ]
+        for pat, rep in replacements:
+            cleaned = re.sub(pat, rep, cleaned, flags=re.I)
+        return cleaned.strip()
+
+    def try_instant(self, instruction: str, mode: str = "dry-run") -> Optional[PlanResult]:
+        text = self._normalize_multilingual(instruction)
+        low = text.lower()
+
+        if mode == "guide":
+            if low.startswith("where is ") or low.startswith("point to ") or low.startswith("highlight "):
+                target = re.sub(r"^(where is|point to|highlight)\s+", "", text, flags=re.I).strip()
+                return PlanResult(
+                    summary=f"Guide highlight for '{target}'",
+                    commands=[
+                        StructuredCommand(action="guide_highlight", target=target, x=640, y=360, reason=f"Look for {target}"),
+                        StructuredCommand(action="say", text=f"I highlighted where '{target}' should appear. Guide Mode will not click it."),
+                    ],
+                    used_instant=True,
+                )
+
+        # YouTube multi-step workflow: open youtube + search + optional play
+        if "youtube" in low:
+            q_match = re.search(r"search(?:\s+for)?\s+(.+?)(?:\s+(?:then|and)\s+(?:play|open|click|watch)|$)", text, re.I)
+            query = q_match.group(1).strip() if q_match else ""
+            wants_play = any(w in low for w in ("play", "watch", "open the", "first", "recent", "popular"))
+            if query:
+                encoded = urllib.parse.quote_plus(query)
+                # sp=CAM%253D sorts by view count / popularity on YouTube
+                url = f"https://www.youtube.com/results?search_query={encoded}"
+                if "popular" in low:
+                    url += "&sp=CAM%253D"
+                cmds = [
+                    StructuredCommand(action="open_url", target=url, reason=f"Open YouTube search for '{query}'"),
+                ]
+                if wants_play:
+                    cmds.extend([
+                        StructuredCommand(action="wait", duration_ms=3500, reason="Wait for YouTube search results to load"),
+                        StructuredCommand(action="click", x=330, y=310, coord_space="norm1000", reason="Click the top matching YouTube video result"),
+                    ])
+                return PlanResult(summary=f"YouTube: search '{query}'" + (" and play top result" if wants_play else ""), commands=cmds, used_instant=True)
+            else:
+                return PlanResult(
+                    summary="Open YouTube",
+                    commands=[StructuredCommand(action="open_url", target="https://www.youtube.com", reason="Open YouTube in browser")],
+                    used_instant=True,
+                )
+
+        # Site-specific search: "search <query> on/in amazon/flipkart/youtube/google"
+        m_site_search = re.search(
+            r"search(?:\s+for)?\s+(.+?)\s+(?:on|in)\s+(amazon|flipkart|youtube|google|wikipedia)\b",
+            text,
+            re.I,
+        )
+        if m_site_search:
+            q = urllib.parse.quote_plus(m_site_search.group(1).strip())
+            site = m_site_search.group(2).lower()
+            site_urls = {
+                "amazon": f"https://www.amazon.in/s?k={q}",
+                "flipkart": f"https://www.flipkart.com/search?q={q}",
+                "youtube": f"https://www.youtube.com/results?search_query={q}",
+                "google": f"https://www.google.com/search?q={q}",
+                "wikipedia": f"https://en.wikipedia.org/wiki/Special:Search?search={q}",
+            }
+            return PlanResult(
+                summary=f"Search '{m_site_search.group(1).strip()}' on {site}",
+                commands=[StructuredCommand(action="open_url", target=site_urls[site], reason=f"Search {site}")],
+                used_instant=True,
+            )
+
+        # System & window shortcuts
+        if low in {"show desktop", "minimize all"}:
+            return PlanResult(summary="Show desktop", commands=[StructuredCommand(action="hotkey", keys=["win", "d"], reason="Minimize all windows")], used_instant=True)
+        if low in {"switch window", "alt tab"}:
+            return PlanResult(summary="Switch window", commands=[StructuredCommand(action="hotkey", keys=["alt", "tab"], reason="Switch window")], used_instant=True)
+        if low in {"new tab"}:
+            return PlanResult(summary="New tab", commands=[StructuredCommand(action="hotkey", keys=["ctrl", "t"], reason="Open new tab")], used_instant=True)
+        if low in {"refresh", "reload"}:
+            return PlanResult(summary="Refresh", commands=[StructuredCommand(action="press", key="f5", reason="Refresh page")], used_instant=True)
+        if low in {"copy"}:
+            return PlanResult(summary="Copy", commands=[StructuredCommand(action="hotkey", keys=["ctrl", "c"], reason="Copy selection")], used_instant=True)
+        if low in {"paste"}:
+            return PlanResult(summary="Paste", commands=[StructuredCommand(action="hotkey", keys=["ctrl", "v"], reason="Paste clipboard")], used_instant=True)
+        if low in {"save"}:
+            return PlanResult(summary="Save", commands=[StructuredCommand(action="hotkey", keys=["ctrl", "s"], reason="Save")], used_instant=True)
+
+        # Chrome / Google search workflow
+        m_search = re.search(r"(?:open\s+chrome\s+(?:and\s+)?)?search(?:\s+google)?(?:\s+for)?\s+(.+)$", text, re.I)
+        if m_search and "youtube" not in low:
+            q = m_search.group(1).strip()
+            url = f"https://www.google.com/search?q={urllib.parse.quote_plus(q)}"
+            return PlanResult(
+                summary=f"Search Google for '{q}'",
+                commands=[StructuredCommand(action="open_url", target=url, reason=f"Search '{q}' in browser")],
+                used_instant=True,
+            )
+
+        if low in {"scroll down", "page down"}:
+            return PlanResult(summary="Scroll down", commands=[StructuredCommand(action="scroll", dy=-5, reason="Instant scroll down")], used_instant=True)
+        if low in {"scroll up", "page up"}:
+            return PlanResult(summary="Scroll up", commands=[StructuredCommand(action="scroll", dy=5, reason="Instant scroll up")], used_instant=True)
+        if low in {"undo", "ctrl+z"}:
+            return PlanResult(summary="Undo", commands=[StructuredCommand(action="hotkey", keys=["ctrl", "z"], reason="Instant undo")], used_instant=True)
+        if low in {"next tab", "switch tab"}:
+            return PlanResult(summary="Next tab", commands=[StructuredCommand(action="hotkey", keys=["ctrl", "tab"], reason="Instant next tab")], used_instant=True)
+        if low in {"previous tab", "prev tab"}:
+            return PlanResult(summary="Previous tab", commands=[StructuredCommand(action="hotkey", keys=["ctrl", "shift", "tab"], reason="Instant previous tab")], used_instant=True)
+
+        # Open app + optional type
+        m_open_type = re.match(r"^(?:open|launch|start)\s+([a-zA-Z0-9_.\- ]+?)\s+(?:and\s+)?type\s+(.+)$", text, re.I)
+        if m_open_type:
+            app_key = m_open_type.group(1).strip().lower()
+            to_type = m_open_type.group(2).strip().strip("\"'")
+            target = self.APP_MAP.get(app_key, app_key)
+            return PlanResult(
+                summary=f"Launch {app_key} and type text",
+                commands=[
+                    StructuredCommand(action="launch_app", target=target, reason=f"Open {app_key}"),
+                    StructuredCommand(action="wait", duration_ms=1500, reason="Wait for window"),
+                    StructuredCommand(action="type", text=to_type, reason="Type requested text"),
+                ],
+                used_instant=True,
+            )
+
+        m_open = re.match(r"^(?:open|launch|start)\s+([a-zA-Z0-9_.\- ]+)$", text, re.I)
+        if m_open:
+            app_key = m_open.group(1).strip().lower()
+            web_url = self.WEB_APP_MAP.get(app_key)
+            if not web_url:
+                close_web = difflib.get_close_matches(app_key, self.WEB_APP_MAP.keys(), n=1, cutoff=0.72)
+                if close_web:
+                    web_url = self.WEB_APP_MAP[close_web[0]]
+            if web_url:
+                return PlanResult(
+                    summary=f"Open {app_key}",
+                    commands=[StructuredCommand(action="open_url", target=web_url, reason=f"Open {app_key} in browser")],
+                    used_instant=True,
+                )
+            target = self.APP_MAP.get(app_key)
+            if not target:
+                close_app = difflib.get_close_matches(app_key, self.APP_MAP.keys(), n=1, cutoff=0.72)
+                if close_app:
+                    target = self.APP_MAP[close_app[0]]
+            if target:
+                return PlanResult(
+                    summary=f"Launch {app_key}",
+                    commands=[StructuredCommand(action="launch_app", target=target, reason=f"Open {app_key}")],
+                    used_instant=True,
+                )
+            # Universal fallback: try launching via Windows shell
+            return PlanResult(
+                summary=f"Launch {app_key}",
+                commands=[StructuredCommand(action="launch_app", target=app_key, reason=f"Launch '{app_key}' via Windows")],
+                used_instant=True,
+            )
+
+        m_url = re.match(r"^(?:open|go to|navigate to)\s+(https?://\S+)$", text, re.I)
+        if m_url:
+            return PlanResult(
+                summary=f"Open URL {m_url.group(1)}",
+                commands=[StructuredCommand(action="open_url", target=m_url.group(1), reason="Open requested URL")],
+                used_instant=True,
+            )
+
+        m_type = re.match(r'^type\s+["\']?(.+?)["\']?$', text, re.I)
+        if m_type:
+            return PlanResult(
+                summary="Type text",
+                commands=[StructuredCommand(action="type", text=m_type.group(1), reason="Instant type text")],
+                used_instant=True,
+            )
+
+        return None
+
+    async def plan(
+        self,
+        instruction: str,
+        mode: str,
+        elements: list[dict[str, Any]],
+        active_window: str = "",
+        image_base64: Optional[str] = None,
+        adapter: Optional[ProviderAdapter] = None,
+        model: Optional[str] = None,
+        temperature: float = 0.2,
+        memory_context: Optional[list[str]] = None,
+    ) -> PlanResult:
+        instant = self.try_instant(instruction, mode=mode)
+        if instant is not None:
+            return instant
+
+        if adapter is None or not model:
+            if mode == "guide":
+                return PlanResult(
+                    summary=f"Guide instructions for: {instruction}",
+                    commands=[
+                        StructuredCommand(action="guide_circle", target=instruction, x=500, y=320, reason="Suggested target area"),
+                        StructuredCommand(action="say", text=f"Guide Mode: To '{instruction}', locate the highlighted region on '{active_window or 'your desktop'}'."),
+                    ],
+                )
+            return PlanResult(
+                summary=f"Inspect and prepare for: {instruction}",
+                commands=[
+                    StructuredCommand(action="inspect", reason="No AI provider connected; inspected desktop state"),
+                    StructuredCommand(action="say", text=f"No active AI model responded. Configure Ollama or a cloud provider in AI Models to plan '{instruction}'."),
+                ],
+            )
+
+        sys_prompt = (
+            "You are AI WINDOWS Planner. Convert the user's Windows desktop instruction into a safe, minimal JSON action plan.\n"
+            f"Current operating mode: {mode}. Active window: {active_window or 'Desktop'}.\n"
+            "If mode is 'guide', ONLY use guide_point, guide_arrow, guide_circle, guide_highlight, say, done.\n"
+            "Prefer UIA actions (uia_invoke, uia_set_value, focus_window, launch_app, open_url) over raw coordinates.\n"
+            "Return ONLY valid JSON: {\"summary\": \"...\", \"commands\": [{\"action\": \"...\", \"target\": \"...\", \"text\": \"...\", \"x\": null, \"y\": null, \"keys\": null, \"reason\": \"...\"}]}.\n"
+            f"Visible UIA elements (first 25): {json.dumps(elements[:25])}\n"
+            f"Recent context: {json.dumps(memory_context or [])}"
+        )
+
+        raw = await adapter.chat_completion(
+            model=model,
+            messages=[
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": instruction},
+            ],
+            temperature=temperature,
+            image_base64=image_base64,
+            json_mode=True,
+        )
+        data = json.loads(raw)
+        cmds = [StructuredCommand.model_validate(c) for c in data.get("commands", [])]
+        return PlanResult(summary=str(data.get("summary", instruction)), commands=cmds)

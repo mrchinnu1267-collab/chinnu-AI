@@ -1,0 +1,441 @@
+from __future__ import annotations
+
+import json
+import os
+import time
+import uuid
+from typing import Any, Optional
+
+import psutil
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+
+from ai_windows.automation.executor import WindowsExecutor
+from ai_windows.decisions.engine import DecisionEngine
+from ai_windows.mcp.server import build_mcp_router, get_mcp_token
+from ai_windows.planner.engine import PlannerEngine
+from ai_windows.providers.adapters import ProviderAdapter, resolve_api_key
+from ai_windows.safety.gate import SafetyGate
+from ai_windows.storage.db import Database
+from ai_windows.vision.observer import ScreenObserver
+from ai_windows.voice.subsystem import VoiceSubsystem
+from ai_windows.tasks.manager import TaskOrchestrator
+
+
+class RunInstructionReq(BaseModel):
+    instruction: str
+    mode: Optional[str] = None
+    priority: int = 1
+    active_window: str = ""
+    elements: list[dict[str, Any]] = []
+
+
+class ProviderUpsertReq(BaseModel):
+    id: str
+    name: str
+    kind: str
+    base_url: str
+    enabled: bool = True
+    is_local: bool = False
+    has_credential: bool = False
+    capabilities: dict[str, Any] = {}
+
+
+class ModelConfigReq(BaseModel):
+    role: str
+    provider_id: str
+    model_name: str
+    temperature: float = 0.2
+    max_requests_per_min: int = 60
+    fallback_provider_id: Optional[str] = None
+    fallback_model_name: Optional[str] = None
+
+
+class ConfirmReplyReq(BaseModel):
+    step_id: str
+    approved: bool
+
+
+class SettingReq(BaseModel):
+    key: str
+    value: str
+
+
+class SpeakReq(BaseModel):
+    text: str
+
+
+class ConversationReq(BaseModel):
+    title: str = "New Session"
+
+
+class PreferenceReq(BaseModel):
+    key: str
+    notes: str
+
+
+def create_app(db_path: Optional[str] = None) -> FastAPI:
+    db = Database(db_path or os.getenv("AI_WINDOWS_DB_PATH") or None)
+    safety = SafetyGate()
+    observer = ScreenObserver(
+        max_edge=int(db.get_setting("capture_max_edge", "1280")),
+        quality=int(db.get_setting("capture_quality", "70")),
+    )
+    planner = PlannerEngine()
+    decider = DecisionEngine()
+    executor = WindowsExecutor()
+    voice = VoiceSubsystem()
+    orchestrator = TaskOrchestrator(db, safety, observer, planner, decider, executor)
+
+    app = FastAPI(title="AI WINDOWS Backend", version="0.1.0")
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["http://localhost:1420", "http://127.0.0.1:1420", "tauri://localhost", "http://tauri.localhost"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    app.include_router(build_mcp_router(orchestrator))
+
+    @app.on_event("startup")
+    async def _auto_start_wake() -> None:
+        import asyncio
+        loop = asyncio.get_running_loop()
+
+        def _on_voice_cmd(cmd_text: str, lang: str) -> None:
+            async def _run_and_reply() -> None:
+                try:
+                    task = await orchestrator.run_instruction(cmd_text, mode="drive")
+                    if task.get("status") == "completed":
+                        replies = {
+                            "te": "పూర్తయింది. మీ పని అయిపోయింది.",
+                            "hi": "हो गया, मैंने आपका काम पूरा कर दिया है।",
+                            "ta": "முடிந்தது, உங்கள் வேலை நிறைவடைந்தது.",
+                            "en": "Done. I completed that for you.",
+                        }
+                        voice.speak(replies.get(lang, replies["en"]), lang=lang)
+                    elif task.get("status") == "awaiting_confirm":
+                        voice.speak("Please confirm this action on screen.", lang="en")
+                    else:
+                        voice.speak("I could not complete that task.", lang="en")
+                finally:
+                    if not voice.is_speaking:
+                        voice.state = "idle"
+
+            asyncio.run_coroutine_threadsafe(_run_and_reply(), loop)
+
+        voice.start_wake_listener(_on_voice_cmd)
+
+    @app.get("/health")
+    def health() -> dict[str, Any]:
+        return {
+            "ok": True,
+            "service": "ai-windows-brain",
+            "version": "0.1.0",
+            "mode": db.get_setting("mode", "dry-run"),
+            "no_cloud": db.get_setting("no_cloud", "false") == "true",
+            "emergency_stopped": safety.emergency_stopped,
+            "cpu_percent": psutil.cpu_percent(interval=None),
+            "memory_percent": psutil.virtual_memory().percent,
+            "mcp_token_configured": len(get_mcp_token()) >= 32,
+        }
+
+    @app.get("/api/settings")
+    def get_settings() -> dict[str, str]:
+        return db.get_all_settings()
+
+    @app.post("/api/settings")
+    def update_setting(req: SettingReq) -> dict[str, Any]:
+        db.set_setting(req.key, req.value)
+        if req.key == "capture_max_edge":
+            observer.max_edge = int(req.value)
+        elif req.key == "capture_quality":
+            observer.quality = int(req.value)
+        elif req.key == "private_mode":
+            observer.private_mode = req.value == "true"
+        return {"ok": True, "key": req.key, "value": req.value}
+
+    @app.get("/api/providers")
+    def list_providers() -> list[dict[str, Any]]:
+        return db.list_providers()
+
+    @app.post("/api/providers")
+    def upsert_provider(req: ProviderUpsertReq) -> dict[str, Any]:
+        db.upsert_provider(req.model_dump())
+        return {"ok": True}
+
+    @app.delete("/api/providers/{provider_id}")
+    def delete_provider(provider_id: str) -> dict[str, Any]:
+        db.delete_provider(provider_id)
+        return {"ok": True}
+
+    @app.post("/api/providers/{provider_id}/test")
+    async def test_provider(provider_id: str) -> dict[str, Any]:
+        providers = {p["id"]: p for p in db.list_providers()}
+        p = providers.get(provider_id)
+        if not p:
+            raise HTTPException(status_code=404, detail="Provider not found")
+        if db.get_setting("no_cloud", "false") == "true" and not p["is_local"]:
+            return {"ok": False, "models": [], "message": "Blocked in No-Cloud mode"}
+        adapter = ProviderAdapter(p["id"], p["kind"], p["base_url"], api_key=resolve_api_key(provider_id), is_local=p["is_local"])
+        return await adapter.test_connection()
+
+    @app.get("/api/models")
+    def get_models() -> list[dict[str, Any]]:
+        return db.get_model_configs()
+
+    @app.post("/api/models")
+    def set_model(req: ModelConfigReq) -> dict[str, Any]:
+        db.set_model_config(
+            req.role,
+            req.provider_id,
+            req.model_name,
+            req.temperature,
+            req.max_requests_per_min,
+            req.fallback_provider_id,
+            req.fallback_model_name,
+        )
+        return {"ok": True}
+
+    @app.post("/api/tasks/run")
+    async def run_task(req: RunInstructionReq) -> dict[str, Any]:
+        return await orchestrator.run_instruction(
+            instruction=req.instruction,
+            mode=req.mode,
+            priority=req.priority,
+            elements=req.elements,
+            active_window=req.active_window,
+        )
+
+    @app.post("/api/tasks/enqueue")
+    async def enqueue_task(req: RunInstructionReq) -> dict[str, Any]:
+        return await orchestrator.enqueue_instruction(
+            instruction=req.instruction,
+            mode=req.mode,
+            priority=req.priority,
+            elements=req.elements,
+            active_window=req.active_window,
+        )
+
+    @app.get("/api/tasks")
+    def list_tasks(status: Optional[str] = None, limit: int = 100) -> list[dict[str, Any]]:
+        return db.list_tasks(status=status, limit=limit)
+
+    @app.get("/api/tasks/{task_id}")
+    def get_task(task_id: str) -> dict[str, Any]:
+        t = db.get_task(task_id)
+        if not t:
+            raise HTTPException(status_code=404, detail="Task not found")
+        return t
+
+    @app.post("/api/confirm")
+    def confirm_step(req: ConfirmReplyReq) -> dict[str, Any]:
+        return orchestrator.resolve_confirmation(req.step_id, req.approved)
+
+    @app.get("/api/confirm/pending")
+    def pending_confirms() -> list[dict[str, Any]]:
+        return list(orchestrator.pending_confirmations.values())
+
+    @app.post("/api/emergency-stop")
+    def emergency_stop() -> dict[str, Any]:
+        safety.trigger_emergency_stop()
+        voice.interrupt_speech()
+        db.log_event("safety.emergency_stop", "Global emergency stop activated")
+        return {"ok": True, "emergency_stopped": True}
+
+    @app.post("/api/emergency-stop/clear")
+    def clear_emergency_stop() -> dict[str, Any]:
+        safety.clear_emergency_stop()
+        db.log_event("safety.emergency_cleared", "Emergency stop cleared")
+        return {"ok": True, "emergency_stopped": False}
+
+    @app.get("/api/screen/frame")
+    def screen_frame(force: bool = True) -> dict[str, Any]:
+        pkt = observer.capture_once(force=force)
+        if not pkt:
+            return {"ok": False}
+        return {
+            "ok": True,
+            "seq": pkt.seq,
+            "ts": pkt.ts,
+            "width": pkt.width,
+            "height": pkt.height,
+            "changed": pkt.changed,
+            "diff_score": pkt.diff_score,
+            "jpeg_base64": pkt.jpeg_base64,
+            "paused": observer.paused,
+        }
+
+    @app.post("/api/screen/pause")
+    def toggle_screen_pause(paused: bool = True) -> dict[str, Any]:
+        observer.paused = paused
+        return {"ok": True, "paused": observer.paused}
+
+    @app.get("/api/history/logs")
+    def history_logs(limit: int = 200, task_id: Optional[str] = None) -> list[dict[str, Any]]:
+        return db.list_logs(limit=limit, task_id=task_id)
+
+    @app.delete("/api/history")
+    def clear_history() -> dict[str, Any]:
+        db.clear_history()
+        return {"ok": True}
+
+    @app.get("/api/telemetry")
+    def telemetry() -> dict[str, Any]:
+        tasks = db.list_tasks(limit=200)
+        completed = sum(1 for t in tasks if t["status"] == "completed")
+        failed = sum(1 for t in tasks if t["status"] in {"failed", "cancelled"})
+        return {
+            "capture_ms": round(orchestrator.metrics.capture_ms, 2),
+            "inference_ms": round(orchestrator.metrics.inference_ms, 2),
+            "safety_ms": round(orchestrator.metrics.safety_ms, 2),
+            "dispatch_ms": round(orchestrator.metrics.dispatch_ms, 2),
+            "total_ms": round(orchestrator.metrics.total_ms, 2),
+            "history": orchestrator.metrics.history,
+            "tasks_completed": completed,
+            "tasks_failed": failed,
+            "tasks_total": len(tasks),
+        }
+
+    @app.post("/api/voice/speak")
+    def voice_speak(req: SpeakReq) -> dict[str, Any]:
+        return voice.speak(req.text)
+
+    @app.post("/api/voice/interrupt")
+    def voice_interrupt() -> dict[str, Any]:
+        voice.interrupt_speech()
+        return {"ok": True}
+
+    @app.get("/api/voice/status")
+    def voice_status() -> dict[str, Any]:
+        return voice.status()
+
+    @app.post("/api/voice/wake/start")
+    def wake_start() -> dict[str, Any]:
+        import asyncio
+        loop = asyncio.get_event_loop()
+
+        def _on_cmd(cmd_text: str, lang: str) -> None:
+            async def _run() -> None:
+                try:
+                    await orchestrator.enqueue_instruction(cmd_text, mode="drive")
+                finally:
+                    if not voice.is_speaking:
+                        voice.state = "idle"
+
+            asyncio.run_coroutine_threadsafe(_run(), loop)
+
+        ok = voice.start_wake_listener(_on_cmd)
+        return {"ok": ok, "is_listening": voice.is_listening, "assistant_name": "Chinnu"}
+
+    @app.post("/api/voice/wake/stop")
+    def wake_stop() -> dict[str, Any]:
+        voice.stop_wake_listener()
+        return {"ok": True, "is_listening": False}
+
+    @app.post("/api/voice/language")
+    def set_voice_language(req: SettingReq) -> dict[str, Any]:
+        voice.config.language = req.value
+        db.set_setting("voice_language", req.value)
+        return {"ok": True, "language": req.value}
+
+    @app.get("/api/mcp/info")
+    def mcp_info() -> dict[str, Any]:
+        return {
+            "endpoint": "http://127.0.0.1:8765/mcp",
+            "token": get_mcp_token(),
+            "loopback_only": True,
+        }
+
+    @app.get("/api/sessions")
+    def list_sessions() -> list[dict[str, Any]]:
+        return db.list_conversations()
+
+    @app.post("/api/sessions")
+    def create_session(req: ConversationReq) -> dict[str, Any]:
+        return db.create_conversation(req.title)
+
+    @app.patch("/api/sessions/{session_id}")
+    def rename_session(session_id: str, req: ConversationReq) -> dict[str, Any]:
+        db.rename_conversation(session_id, req.title)
+        return {"ok": True}
+
+    @app.delete("/api/sessions/{session_id}")
+    def delete_session(session_id: str) -> dict[str, Any]:
+        db.delete_conversation(session_id)
+        return {"ok": True}
+
+    @app.get("/api/sessions/{session_id}/messages")
+    def get_session_messages(session_id: str) -> list[dict[str, Any]]:
+        return db.list_messages(session_id)
+
+    @app.get("/api/preferences")
+    def list_preferences() -> list[dict[str, Any]]:
+        return db.list_preferences()
+
+    @app.post("/api/preferences")
+    def set_preference(req: PreferenceReq) -> dict[str, Any]:
+        db.set_preference(req.key, req.notes)
+        return {"ok": True}
+
+    @app.delete("/api/preferences/{key}")
+    def delete_preference(key: str) -> dict[str, Any]:
+        db.delete_preference(key)
+        return {"ok": True}
+
+    @app.websocket("/v1/session")
+    async def ws_session(ws: WebSocket) -> None:
+        await ws.accept()
+        session_id = f"sess_{uuid.uuid4().hex[:10]}"
+        await ws.send_json({
+            "id": uuid.uuid4().hex,
+            "type": "session.created",
+            "session_id": session_id,
+            "ts": time.time(),
+            "data": {"mode": db.get_setting("mode", "dry-run")},
+        })
+        try:
+            while True:
+                raw = await ws.receive_text()
+                msg = json.loads(raw)
+                mtype = msg.get("type", "")
+                data = msg.get("data", {})
+                if mtype == "input.text.append":
+                    task = await orchestrator.run_instruction(
+                        instruction=str(data.get("text", "")),
+                        mode=data.get("mode"),
+                        active_window=str(data.get("active_window", "")),
+                        elements=data.get("elements", []),
+                    )
+                    await ws.send_json({
+                        "id": uuid.uuid4().hex,
+                        "type": "task.updated",
+                        "session_id": session_id,
+                        "task_id": task["id"],
+                        "ts": time.time(),
+                        "data": task,
+                    })
+                elif mtype == "session.stop":
+                    safety.trigger_emergency_stop()
+                    await ws.send_json({
+                        "id": uuid.uuid4().hex,
+                        "type": "safety.finished",
+                        "session_id": session_id,
+                        "ts": time.time(),
+                        "data": {"emergency_stopped": True},
+                    })
+                elif mtype == "mode.set":
+                    mode = str(data.get("mode", "dry-run"))
+                    db.set_setting("mode", mode)
+                    await ws.send_json({
+                        "id": uuid.uuid4().hex,
+                        "type": "mode.changed",
+                        "session_id": session_id,
+                        "ts": time.time(),
+                        "data": {"mode": mode},
+                    })
+        except WebSocketDisconnect:
+            return
+
+    return app

@@ -1,0 +1,369 @@
+from __future__ import annotations
+
+import ipaddress
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from typing import Callable, Literal, Optional
+from urllib.parse import urlparse
+
+import httpx
+import numpy as np
+import sounddevice as sd
+import speech_recognition as sr
+
+
+VoiceState = Literal["idle", "listening", "thinking", "speaking"]
+
+SUPPORTED_LANGUAGES = [
+    {"code": "auto", "name": "Auto-Detect (Multilingual)"},
+    {"code": "en-IN", "name": "English (India)"},
+    {"code": "en-US", "name": "English (US)"},
+    {"code": "te-IN", "name": "Telugu (తెలుగు)"},
+    {"code": "hi-IN", "name": "Hindi (हिन्दी)"},
+    {"code": "ta-IN", "name": "Tamil (தமிழ்)"},
+    {"code": "kn-IN", "name": "Kannada (ಕನ್ನಡ)"},
+    {"code": "ml-IN", "name": "Malayalam (മലയാളം)"},
+    {"code": "es-ES", "name": "Spanish"},
+    {"code": "fr-FR", "name": "French"},
+]
+
+WAKE_RESPONSES = {
+    "en": "How can I help you?",
+    "te": "చెప్పండి, నేను మీకు ఎలా సహాయం చేయగలను?",
+    "hi": "बोलिए, मैं आपकी क्या मदद कर सकती हूँ?",
+    "ta": "சொல்லுங்கள், நான் உங்களுக்கு எப்படி உதவ முடியும்?",
+}
+
+
+def detect_language(text: str) -> str:
+    """Detect spoken/written language from Unicode script or common transliterated markers."""
+    if re.search(r"[\u0C00-\u0C7F]", text):
+        return "te"
+    if re.search(r"[\u0900-\u097F]", text):
+        return "hi"
+    if re.search(r"[\u0B80-\u0BFF]", text):
+        return "ta"
+    low = text.lower()
+    if any(w in low for w in ("cheyi", "chey", "telugu", "ela", "kavali", "chudu", "open cheyi")):
+        return "te"
+    if any(w in low for w in ("kholo", "chalao", "likho", "karo", "hindi", "kya", "kaise")):
+        return "hi"
+    if any(w in low for w in ("pannu", "tamil", "epdi")):
+        return "ta"
+    return "en"
+
+
+@dataclass
+class VoiceConfig:
+    assistant_name: str = "Chinnu"
+    wake_word_enabled: bool = True
+    language: str = "auto"
+    stt_backend: str = "google"
+    whisper_url: str = "http://127.0.0.1:8080/inference"
+    tts_backend: str = "windows-sapi"
+    tts_rate: int = 1
+    tts_volume: int = 95
+    live_mode_active: bool = False
+    cloud_disclosure_acked: bool = False
+
+
+class ChinnuWakeListener:
+    """Continuous Windows microphone listener using sounddevice + SpeechRecognition.
+
+    Streams real-time RMS audio levels for animated UI dots, detects speech segments
+    via energy VAD, and triggers Google-Assistant-style wake responses for 'Chinnu'.
+    """
+
+    WAKE_VARIANTS = (
+        "hey chinnu",
+        "hi chinnu",
+        "hello chinnu",
+        "ok chinnu",
+        "chinnu",
+        "chinna",
+        "cheenu",
+        "chinu",
+        "chenu",
+        "chin new",
+        "she knew",
+        "jinnu",
+        "chennu",
+        "tinu",
+    )
+
+    def __init__(
+        self,
+        on_command: Callable[[str, str], None],
+        on_wake: Callable[[str], None],
+        on_level: Callable[[float], None],
+        language_getter: Optional[Callable[[], str]] = None,
+    ) -> None:
+        self.on_command = on_command
+        self.on_wake = on_wake
+        self.on_level = on_level
+        self.language_getter = language_getter or (lambda: "auto")
+        self._running = False
+        self._thread: Optional[threading.Thread] = None
+        self._audio_q: queue.Queue[bytes] = queue.Queue(maxsize=200)
+        self._recognizer = sr.Recognizer()
+        self.last_heard: str = ""
+        self.error: Optional[str] = None
+        self.awaiting_command_until: float = 0.0
+
+    def start(self) -> bool:
+        if self._running:
+            return True
+        self._running = True
+        self.error = None
+        self._thread = threading.Thread(target=self._capture_and_recognize_loop, daemon=True)
+        self._thread.start()
+        return True
+
+    def _capture_and_recognize_loop(self) -> None:
+        samplerate = 16000
+        blocksize = 1600  # 100ms chunks
+
+        def _callback(indata: np.ndarray, frames: int, time_info: object, status: object) -> None:
+            if not self._running:
+                return
+            pcm = indata.copy().tobytes()
+            try:
+                self._audio_q.put_nowait(pcm)
+            except queue.Full:
+                pass
+
+        while self._running:
+            try:
+                with sd.InputStream(
+                    samplerate=samplerate,
+                    channels=1,
+                    dtype="int16",
+                    blocksize=blocksize,
+                    callback=_callback,
+                ):
+                    speech_buf: list[bytes] = []
+                    in_speech = False
+                    silence_chunks = 0
+                    speech_threshold = 0.009
+
+                    while self._running:
+                        try:
+                            chunk = self._audio_q.get(timeout=0.25)
+                        except queue.Empty:
+                            continue
+
+                        samples = np.frombuffer(chunk, dtype=np.int16).astype(np.float32) / 32768.0
+                        rms = float(np.sqrt(np.mean(samples * samples)))
+                        level = min(1.0, rms * 10.0)
+                        self.on_level(level)
+
+                        if rms > speech_threshold:
+                            in_speech = True
+                            silence_chunks = 0
+                            speech_buf.append(chunk)
+                            if len(speech_buf) > 70:  # cap ~7s utterance
+                                self._process_segment(b"".join(speech_buf), samplerate)
+                                speech_buf.clear()
+                                in_speech = False
+                        elif in_speech:
+                            speech_buf.append(chunk)
+                            silence_chunks += 1
+                            if silence_chunks >= 6:  # ~0.6s pause -> end of utterance
+                                if len(speech_buf) >= 3:
+                                    self._process_segment(b"".join(speech_buf), samplerate)
+                                speech_buf.clear()
+                                in_speech = False
+                                silence_chunks = 0
+            except Exception as exc:
+                self.error = str(exc)
+                time.sleep(1.5)
+
+    def _process_segment(self, raw_pcm: bytes, samplerate: int) -> None:
+        audio_data = sr.AudioData(raw_pcm, samplerate, 2)
+        lang_cfg = self.language_getter()
+        lang_arg = "en-IN" if lang_cfg == "auto" else lang_cfg
+        try:
+            text = self._recognizer.recognize_google(audio_data, language=lang_arg)
+            if text:
+                self.last_heard = text.strip()
+                self._handle_utterance(self.last_heard)
+        except sr.UnknownValueError:
+            pass
+        except Exception as exc:
+            self.error = str(exc)
+
+    def _handle_utterance(self, text: str) -> None:
+        low = text.lower().strip()
+        lang = detect_language(text)
+        now = time.time()
+
+        matched_wake = any(v in low for v in self.WAKE_VARIANTS)
+        if matched_wake:
+            cleaned = low
+            for v in self.WAKE_VARIANTS:
+                cleaned = cleaned.replace(v, "")
+            cleaned = cleaned.strip(" ,.!?:;")
+            if not cleaned:
+                self.awaiting_command_until = now + 12.0
+                self.on_wake(lang)
+                return
+            self.awaiting_command_until = 0.0
+            self.on_command(cleaned, lang)
+            return
+
+        if now <= self.awaiting_command_until:
+            self.awaiting_command_until = 0.0
+            self.on_command(text, lang)
+
+    def stop(self) -> None:
+        self._running = False
+
+
+class VoiceSubsystem:
+    """Chinnu voice interaction subsystem: Wake-word, Multi-language STT, Windows SAPI TTS."""
+
+    def __init__(self) -> None:
+        self.config = VoiceConfig()
+        self._tts_proc: Optional[subprocess.Popen[bytes]] = None
+        self.is_listening = False
+        self.is_speaking = False
+        self.state: VoiceState = "idle"
+        self.audio_level: float = 0.0
+        self.last_response: str = ""
+        self.wake_listener: Optional[ChinnuWakeListener] = None
+
+    @staticmethod
+    def is_loopback_url(url: str) -> bool:
+        try:
+            host = urlparse(url).hostname or ""
+            if host in {"localhost", "127.0.0.1", "::1"}:
+                return True
+            return ipaddress.ip_address(host).is_loopback
+        except Exception:
+            return False
+
+    def speak(self, text: str, lang: Optional[str] = None) -> dict[str, object]:
+        self.interrupt_speech()
+        if not text.strip():
+            return {"ok": True, "message": "Nothing to speak"}
+        self.last_response = text
+        if sys.platform != "win32":
+            return {"ok": False, "message": "Windows SAPI TTS requires win32"}
+        self.state = "speaking"
+        safe = text.replace("'", "''")
+        ps = (
+            "Add-Type -AssemblyName System.Speech; "
+            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+            f"$s.Rate = {max(-10, min(10, self.config.tts_rate))}; "
+            f"$s.Volume = {max(0, min(100, self.config.tts_volume))}; "
+            f"$s.Speak('{safe}')"
+        )
+        self._tts_proc = subprocess.Popen(["powershell", "-NoProfile", "-Command", ps])
+        self.is_speaking = True
+
+        def _watch_tts() -> None:
+            if self._tts_proc:
+                self._tts_proc.wait()
+            self.is_speaking = False
+            if self.state == "speaking":
+                self.state = "listening" if (self.wake_listener and time.time() <= self.wake_listener.awaiting_command_until) else "idle"
+
+        threading.Thread(target=_watch_tts, daemon=True).start()
+        return {"ok": True, "message": "Speaking via Windows SAPI", "lang": lang or "en"}
+
+    def interrupt_speech(self) -> None:
+        if self._tts_proc and self._tts_proc.poll() is None:
+            self._tts_proc.terminate()
+        self._tts_proc = None
+        self.is_speaking = False
+
+    def start_wake_listener(self, on_command: Callable[[str, str], None]) -> bool:
+        def _on_wake(lang: str) -> None:
+            self.state = "listening"
+            prompt = WAKE_RESPONSES.get(lang, WAKE_RESPONSES["en"])
+            self.speak(prompt, lang=lang)
+
+        def _on_cmd(cmd: str, lang: str) -> None:
+            self.state = "thinking"
+            on_command(cmd, lang)
+
+        def _on_level(lvl: float) -> None:
+            self.audio_level = round(lvl, 3)
+
+        if self.wake_listener is None:
+            self.wake_listener = ChinnuWakeListener(
+                on_command=_on_cmd,
+                on_wake=_on_wake,
+                on_level=_on_level,
+                language_getter=lambda: self.config.language,
+            )
+        ok = self.wake_listener.start()
+        self.is_listening = ok
+        return ok
+
+    def stop_wake_listener(self) -> None:
+        if self.wake_listener:
+            self.wake_listener.stop()
+        self.is_listening = False
+        self.state = "idle"
+        self.audio_level = 0.0
+
+    async def transcribe(self, audio_bytes: bytes, no_cloud: bool = False, api_key: Optional[str] = None) -> dict[str, object]:
+        backend = self.config.stt_backend
+        lang = None if self.config.language == "auto" else self.config.language.split("-")[0]
+        if backend == "whisper-local":
+            if not self.is_loopback_url(self.config.whisper_url):
+                return {"ok": False, "text": "", "error": "Local Whisper URL must be loopback"}
+            try:
+                async with httpx.AsyncClient(timeout=20.0) as client:
+                    files = {"file": ("audio.wav", audio_bytes, "audio/wav")}
+                    data = {"language": lang} if lang else {}
+                    r = await client.post(self.config.whisper_url, files=files, data=data)
+                    r.raise_for_status()
+                    return {"ok": True, "text": r.json().get("text", ""), "backend": "whisper-local", "cloud": False}
+            except Exception as exc:
+                return {"ok": False, "text": "", "error": f"whisper-local unavailable: {exc}", "cloud": False}
+
+        if no_cloud:
+            return {"ok": False, "text": "", "error": "Cloud STT blocked in No-Cloud mode", "cloud": False}
+
+        if backend == "openai" and api_key:
+            async with httpx.AsyncClient(timeout=25.0) as client:
+                files = {"file": ("audio.wav", audio_bytes, "audio/wav")}
+                data = {"model": "gpt-4o-mini-transcribe"}
+                if lang:
+                    data["language"] = lang
+                r = await client.post(
+                    "https://api.openai.com/v1/audio/transcriptions",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    files=files,
+                    data=data,
+                )
+                r.raise_for_status()
+                return {"ok": True, "text": r.json().get("text", ""), "backend": "openai", "cloud": True}
+
+        return {"ok": False, "text": "", "error": f"STT backend '{backend}' not configured", "cloud": backend != "whisper-local"}
+
+    def status(self) -> dict[str, object]:
+        return {
+            "assistant_name": self.config.assistant_name,
+            "wake_word_enabled": self.config.wake_word_enabled,
+            "language": self.config.language,
+            "supported_languages": SUPPORTED_LANGUAGES,
+            "stt_backend": self.config.stt_backend,
+            "tts_backend": self.config.tts_backend,
+            "is_listening": self.is_listening,
+            "is_speaking": self.is_speaking,
+            "state": self.state,
+            "audio_level": self.audio_level,
+            "last_heard": self.wake_listener.last_heard if self.wake_listener else "",
+            "last_response": self.last_response,
+            "wake_error": self.wake_listener.error if self.wake_listener else None,
+            "live_mode_active": self.config.live_mode_active,
+            "ts": time.time(),
+        }

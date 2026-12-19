@@ -1,0 +1,140 @@
+import { useRef, useState } from "react";
+import { Check, Mic, MicOff, Send, Trash2, Volume2, X } from "lucide-react";
+import { api } from "../services/api";
+import { useAppStore } from "../stores/useAppStore";
+
+export function AssistantPage() {
+  const { messages, busy, mode, pendingConfirms, sendInstruction, resolveConfirm, clearMessages } = useAppStore();
+  const [input, setInput] = useState("");
+  const [pttActive, setPttActive] = useState(false);
+  const recRef = useRef<{ stop: () => void } | null>(null);
+
+  const toggleVoiceInput = () => {
+    if (pttActive) {
+      recRef.current?.stop();
+      setPttActive(false);
+      return;
+    }
+    const SpeechRec = (window as unknown as Record<string, unknown>).SpeechRecognition ||
+      (window as unknown as Record<string, unknown>).webkitSpeechRecognition;
+    if (!SpeechRec) {
+      api.startWake().catch(() => {});
+      setPttActive(true);
+      return;
+    }
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const rec = new (SpeechRec as any)();
+    rec.continuous = true;
+    rec.interimResults = false;
+    rec.lang = "en-IN";
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    rec.onresult = (ev: any) => {
+      const last = ev.results[ev.results.length - 1];
+      const txt = last?.[0]?.transcript?.trim();
+      if (txt) {
+        sendInstruction(txt);
+      }
+    };
+    rec.onend = () => setPttActive(false);
+    rec.onerror = () => setPttActive(false);
+    rec.start();
+    recRef.current = rec;
+    setPttActive(true);
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!input.trim() || busy) return;
+    const txt = input;
+    setInput("");
+    await sendInstruction(txt);
+  };
+
+  return (
+    <div className="stack" style={{ height: "100%" }}>
+      <div className="between">
+        <div>
+          <h2 style={{ margin: 0 }}>AI Assistant</h2>
+          <div className="muted">Conversational computer control in {mode.toUpperCase()} mode</div>
+        </div>
+        <div className="row">
+          <button
+            className={`btn ${pttActive ? "btn-danger" : ""}`}
+            onClick={toggleVoiceInput}
+            title="Toggle Voice Command Recognition"
+          >
+            {pttActive ? <MicOff size={15} /> : <Mic size={15} />}
+            {pttActive ? "Stop Mic" : "Push-to-Talk"}
+          </button>
+          <button className="btn" onClick={clearMessages}>
+            <Trash2 size={15} /> Clear
+          </button>
+        </div>
+      </div>
+
+      {pendingConfirms.length > 0 && (
+        <div className="card" style={{ borderColor: "var(--warning)", background: "rgba(202, 80, 16, 0.08)" }}>
+          <div style={{ fontWeight: 700, marginBottom: 8 }}>Action Confirmation Required</div>
+          {pendingConfirms.map((c) => (
+            <div key={c.step_id} className="between" style={{ padding: "6px 0" }}>
+              <div>
+                <div style={{ fontWeight: 600 }}>{String(c.command.action)}</div>
+                <div className="muted">{c.reason}</div>
+              </div>
+              <div className="row">
+                <button className="btn btn-primary" onClick={() => resolveConfirm(c.step_id, true)}>
+                  <Check size={14} /> Approve
+                </button>
+                <button className="btn btn-danger" onClick={() => resolveConfirm(c.step_id, false)}>
+                  <X size={14} /> Reject
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="card stack" style={{ flex: 1, overflowY: "auto", minHeight: 360 }}>
+        {messages.map((m) => (
+          <div
+            key={m.id}
+            style={{
+              alignSelf: m.role === "user" ? "flex-end" : "flex-start",
+              maxWidth: "82%",
+              background: m.role === "user" ? "var(--accent)" : "var(--bg-subtle)",
+              color: m.role === "user" ? "#fff" : "var(--text-primary)",
+              padding: "10px 14px",
+              borderRadius: 12,
+            }}
+          >
+            <div style={{ fontSize: 13.5, whiteSpace: "pre-wrap" }}>{m.content}</div>
+            {m.role === "assistant" && (
+              <div className="row" style={{ marginTop: 6 }}>
+                <button
+                  className="btn"
+                  style={{ padding: "3px 8px", fontSize: 11 }}
+                  onClick={() => api.speak(m.content)}
+                >
+                  <Volume2 size={12} /> Speak
+                </button>
+                {m.task && <span className="badge">{m.task.status}</span>}
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+
+      <form className="row" onSubmit={handleSubmit}>
+        <input
+          className="input"
+          placeholder="Ask AI WINDOWS to observe, guide, or act on your Windows desktop..."
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
+        />
+        <button className="btn btn-primary" type="submit" disabled={busy}>
+          <Send size={15} /> Send
+        </button>
+      </form>
+    </div>
+  );
+}

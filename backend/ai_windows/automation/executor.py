@@ -1,0 +1,174 @@
+from __future__ import annotations
+
+import ctypes
+import subprocess
+import sys
+import time
+import webbrowser
+from dataclasses import dataclass
+
+from ai_windows.planner.engine import StructuredCommand
+
+
+@dataclass
+class ExecutionOutcome:
+    ok: bool
+    message: str
+    latency_ms: float
+    verified: bool = False
+
+
+class WindowsExecutor:
+    """Executes validated StructuredCommands on Windows (or simulates in dry-run/guide)."""
+
+    def execute(self, cmd: StructuredCommand, mode: str) -> ExecutionOutcome:
+        t0 = time.perf_counter()
+
+        if mode == "dry-run":
+            return ExecutionOutcome(
+                ok=True,
+                message=f"[DRY-RUN] Would execute {cmd.action} (target={cmd.target}, x={cmd.x}, y={cmd.y}, text={cmd.text})",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                verified=True,
+            )
+
+        if mode == "guide":
+            if cmd.action.startswith("guide_") or cmd.action in {"say", "wait", "inspect", "done", "fail"}:
+                return ExecutionOutcome(
+                    ok=True,
+                    message=f"[GUIDE] {cmd.action}: {cmd.reason or cmd.text or cmd.target or ''}",
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    verified=True,
+                )
+            return ExecutionOutcome(
+                ok=False,
+                message=f"[GUIDE] Blocked computer action '{cmd.action}'",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                verified=False,
+            )
+
+        if sys.platform != "win32":
+            return ExecutionOutcome(False, "WindowsExecutor requires win32", (time.perf_counter() - t0) * 1000.0)
+
+        try:
+            msg = self._exec_win32(cmd)
+            return ExecutionOutcome(True, msg, (time.perf_counter() - t0) * 1000.0, verified=True)
+        except Exception as exc:
+            return ExecutionOutcome(False, f"Execution error: {exc}", (time.perf_counter() - t0) * 1000.0, verified=False)
+
+    @staticmethod
+    def _resolve_coords(cmd: StructuredCommand) -> tuple[int, int]:
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        sw = max(1, user32.GetSystemMetrics(0))
+        sh = max(1, user32.GetSystemMetrics(1))
+        x = float(cmd.x or 0)
+        y = float(cmd.y or 0)
+        if cmd.coord_space == "norm1000":
+            return int((x / 1000.0) * sw), int((y / 1000.0) * sh)
+        return int(x), int(y)
+
+    def _exec_win32(self, cmd: StructuredCommand) -> str:
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+
+        if cmd.action == "move" and cmd.x is not None and cmd.y is not None:
+            px, py = self._resolve_coords(cmd)
+            user32.SetCursorPos(px, py)
+            return f"Moved cursor to ({px}, {py})"
+
+        if cmd.action in {"click", "double_click", "right_click", "middle_click"}:
+            if cmd.x is not None and cmd.y is not None:
+                px, py = self._resolve_coords(cmd)
+                user32.SetCursorPos(px, py)
+                time.sleep(0.05)
+            else:
+                px, py = 0, 0
+            down_flag, up_flag = 0x0002, 0x0004
+            if cmd.action == "right_click":
+                down_flag, up_flag = 0x0008, 0x0010
+            elif cmd.action == "middle_click":
+                down_flag, up_flag = 0x0020, 0x0040
+            clicks = 2 if cmd.action == "double_click" else 1
+            for _ in range(clicks):
+                user32.mouse_event(down_flag, 0, 0, 0, 0)
+                user32.mouse_event(up_flag, 0, 0, 0, 0)
+            return f"Performed {cmd.action} at ({px}, {py})"
+
+        if cmd.action == "scroll":
+            dy = int(cmd.dy or 0)
+            if dy != 0:
+                user32.mouse_event(0x0800, 0, 0, dy * 120, 0)
+            return f"Scrolled dy={dy}"
+
+        if cmd.action == "type" and cmd.text is not None:
+            for ch in cmd.text:
+                code = ord(ch)
+                if ch == "\n":
+                    user32.keybd_event(0x0D, 0, 0, 0)
+                    user32.keybd_event(0x0D, 0, 2, 0)
+                else:
+                    vk = user32.VkKeyScanW(code)
+                    if vk != -1:
+                        shift = (vk >> 8) & 1
+                        if shift:
+                            user32.keybd_event(0x10, 0, 0, 0)
+                        user32.keybd_event(vk & 0xFF, 0, 0, 0)
+                        user32.keybd_event(vk & 0xFF, 0, 2, 0)
+                        if shift:
+                            user32.keybd_event(0x10, 0, 2, 0)
+            return f"Typed {len(cmd.text)} characters"
+
+        if cmd.action == "press" and cmd.key:
+            return self._press_keys([cmd.key])
+
+        if cmd.action == "hotkey" and cmd.keys:
+            return self._press_keys(cmd.keys)
+
+        if cmd.action == "launch_app" and cmd.target:
+            import os
+            try:
+                if cmd.target.startswith(("ms-", "http://", "https://")):
+                    os.startfile(cmd.target)  # type: ignore[attr-defined]
+                else:
+                    subprocess.Popen([cmd.target], shell=False)
+            except FileNotFoundError:
+                # Fallback to Windows ShellExecute (resolves Start Menu / App Paths)
+                os.startfile(cmd.target)  # type: ignore[attr-defined]
+            return f"Launched application '{cmd.target}'"
+
+        if cmd.action == "open_url" and cmd.target:
+            if not cmd.target.startswith(("http://", "https://")):
+                raise ValueError("Only http/https URLs are permitted")
+            webbrowser.open(cmd.target)
+            return f"Opened URL {cmd.target}"
+
+        if cmd.action == "wait":
+            ms = min(8000, max(50, cmd.duration_ms or 500))
+            time.sleep(ms / 1000.0)
+            return f"Waited {ms}ms"
+
+        if cmd.action in {"say", "inspect", "done", "fail"}:
+            return f"{cmd.action}: {cmd.text or cmd.reason or 'ok'}"
+
+        return f"Handled {cmd.action}"
+
+    @staticmethod
+    def _press_keys(keys: list[str]) -> str:
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        vk_map = {
+            "ctrl": 0x11, "control": 0x11, "shift": 0x10, "alt": 0x12,
+            "win": 0x5B, "tab": 0x09, "enter": 0x0D, "return": 0x0D,
+            "esc": 0x1B, "escape": 0x1B, "space": 0x20, "backspace": 0x08,
+            "delete": 0x2E, "f4": 0x73, "f11": 0x7A,
+        }
+        vks = []
+        for k in keys:
+            kl = k.lower()
+            if kl in vk_map:
+                vks.append(vk_map[kl])
+            elif len(kl) == 1 and kl.isalnum():
+                vks.append(ord(kl.upper()))
+        for vk in vks:
+            user32.keybd_event(vk, 0, 0, 0)
+        for vk in reversed(vks):
+            user32.keybd_event(vk, 0, 2, 0)
+        return f"Pressed {'+'.join(keys)}"

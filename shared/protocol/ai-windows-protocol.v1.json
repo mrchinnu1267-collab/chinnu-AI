@@ -1,0 +1,119 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai-windows.local/schemas/ai-windows-protocol.v1.json",
+  "title": "AI WINDOWS Protocol v1",
+  "description": "Strongly typed WebSocket and local IPC contract between React UI, Tauri/Rust native host, Python Brain, and MCP clients.",
+  "type": "object",
+  "required": ["id", "type", "session_id", "ts", "data"],
+  "additionalProperties": false,
+  "properties": {
+    "id": { "type": "string", "minLength": 1 },
+    "type": {
+      "type": "string",
+      "enum": [
+        "session.create",
+        "session.created",
+        "session.pause",
+        "session.resume",
+        "session.stop",
+        "input.text.append",
+        "input.audio.chunk",
+        "input.audio.end",
+        "mode.set",
+        "mode.changed",
+        "capture.frame.meta",
+        "capture.control",
+        "ax.elements",
+        "ax.query",
+        "ax.result",
+        "planner.step",
+        "computer.commands",
+        "computer.command.results",
+        "computer.input.nack",
+        "safety.started",
+        "safety.finished",
+        "confirm.request",
+        "confirm.reply",
+        "guide.draw",
+        "guide.clear",
+        "voice.transcript",
+        "voice.say",
+        "voice.interrupt",
+        "live.start",
+        "live.stop",
+        "live.state",
+        "task.created",
+        "task.updated",
+        "task.cancel",
+        "telemetry.metrics",
+        "error"
+      ]
+    },
+    "session_id": { "type": "string" },
+    "task_id": { "type": ["string", "null"] },
+    "ts": { "type": "number" },
+    "data": { "type": "object" }
+  },
+  "$defs": {
+    "OperatingMode": {
+      "type": "string",
+      "enum": ["dry-run", "background", "drive", "guide"]
+    },
+    "TaskStatus": {
+      "type": "string",
+      "enum": ["pending", "active", "paused", "awaiting_confirm", "completed", "failed", "cancelled"]
+    },
+    "ActionKind": {
+      "type": "string",
+      "enum": [
+        "move", "click", "double_click", "right_click", "middle_click",
+        "drag", "scroll", "hold_mouse", "release_mouse",
+        "type", "press", "hotkey", "hold_key", "release_key",
+        "focus_window", "launch_app", "close_window", "minimize_window", "maximize_window",
+        "open_url", "uia_invoke", "uia_set_value", "uia_select", "uia_focus",
+        "wait", "inspect", "say", "guide_point", "guide_arrow", "guide_circle", "guide_highlight",
+        "done", "fail"
+      ]
+    },
+    "StructuredCommand": {
+      "type": "object",
+      "required": ["cmd_id", "action"],
+      "additionalProperties": false,
+      "properties": {
+        "cmd_id": { "type": "string" },
+        "action": { "$ref": "#/$defs/ActionKind" },
+        "element_id": { "type": ["integer", "null"] },
+        "x": { "type": ["number", "null"] },
+        "y": { "type": ["number", "null"] },
+        "x2": { "type": ["number", "null"] },
+        "y2": { "type": ["number", "null"] },
+        "dx": { "type": ["number", "null"] },
+        "dy": { "type": ["number", "null"] },
+        "text": { "type": ["string", "null"] },
+        "key": { "type": ["string", "null"] },
+        "keys": { "type": ["array", "null"], "items": { "type": "string" } },
+        "target": { "type": ["string", "null"] },
+        "reason": { "type": ["string", "null"] },
+        "duration_ms": { "type": ["integer", "null"] },
+        "coord_space": { "type": "string", "enum": ["pixels", "norm1000"] }
+      }
+    },
+    "BinaryFrameHeader": {
+      "description": "13-byte big-endian header (>BdI): kind(1B: 1=screen_frame JPEG, 2=audio_in PCM16 24kHz, 3=voice_out PCM16 24kHz), ts(8B float64), seq(4B uint32)"
+    },
+    "ErrorCodes": {
+      "type": "string",
+      "enum": [
+        "ERR_INVALID_PROTOCOL",
+        "ERR_SAFETY_DENIED",
+        "ERR_CONFIRM_TIMEOUT",
+        "ERR_NO_CLOUD_BLOCKED",
+        "ERR_PROVIDER_UNAVAILABLE",
+        "ERR_NATIVE_EXECUTION",
+        "ERR_PRIVATE_MODE_VIOLATION",
+        "ERR_RATE_LIMITED",
+        "ERR_CANCELLED"
+      ]
+    }
+  }
+}
