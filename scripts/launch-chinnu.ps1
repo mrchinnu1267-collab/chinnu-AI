@@ -17,6 +17,13 @@ if (-not $uiUp) {
     Start-Sleep -Seconds 2
 }
 
+# Prefer native Rust Tauri executable if built
+$nativeExe = Join-Path $root "apps\desktop\src-tauri\target\release\ai-windows-desktop.exe"
+if (Test-Path $nativeExe) {
+    Start-Process -FilePath $nativeExe
+    exit 0
+}
+
 # Open Chinnu in standalone app-mode window (Edge or Chrome)
 $edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
 $chrome = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"
