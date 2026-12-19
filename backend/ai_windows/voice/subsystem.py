@@ -384,6 +384,18 @@ class VoiceSubsystem:
     async def transcribe(self, audio_bytes: bytes, no_cloud: bool = False, api_key: Optional[str] = None) -> dict[str, object]:
         backend = self.config.stt_backend
         lang = None if self.config.language == "auto" else self.config.language.split("-")[0]
+        if backend == "faster-whisper":
+            try:
+                import io
+                from faster_whisper import WhisperModel
+                if not hasattr(self, "_fw_model") or self._fw_model is None:
+                    self._fw_model = WhisperModel("small", device="auto", compute_type="int8")
+                segments, info = self._fw_model.transcribe(io.BytesIO(audio_bytes), language=lang)
+                text = " ".join(s.text.strip() for s in segments).strip()
+                return {"ok": True, "text": text, "language": getattr(info, "language", lang or "auto"), "backend": "faster-whisper", "cloud": False}
+            except Exception as exc:
+                return {"ok": False, "text": "", "error": f"faster-whisper error: {exc}", "cloud": False}
+
         if backend == "whisper-local":
             if not self.is_loopback_url(self.config.whisper_url):
                 return {"ok": False, "text": "", "error": "Local Whisper URL must be loopback"}
