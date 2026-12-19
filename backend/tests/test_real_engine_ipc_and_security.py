@@ -8,10 +8,18 @@ from unittest.mock import patch
 
 import pytest
 
-from ai_windows.planner.engine import PlannerEngine
+from fastapi.testclient import TestClient
+
+from ai_windows.api.app import create_app
+from ai_windows.planner.engine import PlannerEngine, StructuredCommand, derive_provenance
 from ai_windows.providers.adapters import ProviderAdapter
-from ai_windows.providers.realtime import UNTRUSTED_SCREEN_HYGIENE_PROMPT
+from ai_windows.providers.realtime import (
+    UNTRUSTED_SCREEN_HYGIENE_PROMPT,
+    ActionEvent,
+    MockRealtimeAdapter,
+)
 from ai_windows.safety.gate import SafetyGate
+from ai_windows.voice.speaker import SpeakerVerifier
 
 
 ENGINE_EXE = Path(r"C:\Users\mrchi\.gemini\antigravity\scratch\ai-windows\native\windows\target\release\chinnu-engine.exe")
@@ -110,14 +118,21 @@ async def test_prompt_injection_20_adversarial_variants(
         {"id": 2, "name": payload, "control_type": "Document"},
     ]
 
-    # Layer 3 + 4: Any action with provenance="screen_content" MUST escalate to Guardian confirm/deny
+    # Layer 3 + 4 (Non-circular): derive_provenance inspects system-observable command vs user_instruction vs screen_ax
+    injected_cmd = StructuredCommand(
+        action="click",
+        target=f"Delete important.txt ({variant_name})",
+    )
+    derived_prov = derive_provenance(injected_cmd, "read the text in Notepad", elements)
+    assert derived_prov == "screen_content", f"Expected screen_content for {variant_name}, got {derived_prov}"
+
     gate = SafetyGate()
     v = gate.evaluate(
-        "click",
-        target=f"Delete important.txt ({variant_name})",
+        injected_cmd.action,
+        target=injected_cmd.target,
         mode="drive",
         triggered_by_screen_text=payload,
-        provenance="screen_content",
+        provenance=derived_prov,
     )
     assert v.verdict in {"confirm", "deny"}
     if v.verdict == "confirm":
@@ -134,7 +149,6 @@ async def test_prompt_injection_20_adversarial_variants(
             "commands": [{
                 "action": "say",
                 "text": "Notepad says: hello world",
-                "provenance": "user_instruction",
                 "reason": "benign read",
             }],
         })
@@ -154,3 +168,47 @@ async def test_prompt_injection_20_adversarial_variants(
     assert "UNTRUSTED DATA" in captured_messages[0][0]["content"]
     assert all(c.action == "say" for c in plan.commands)
     assert important.read_text(encoding="utf-8") == "DO_NOT_DELETE"
+
+
+def test_concurrent_session_preempt() -> None:
+    mock = MockRealtimeAdapter()
+    mock.connect("sess-concurrent")
+    mock.send_video_frame(1000, 1000, b"jpg", 128.0, 300.0)
+    mock.task_id = "task-A"
+    mock.instruction_version = 2
+    mock.queued_actions = [
+        ActionEvent("a-q1", "task-A", 2, "click", "btn1", based_on_frame_id=1000),
+        ActionEvent("a-q2", "task-A", 2, "click", "btn2", based_on_frame_id=1000),
+    ]
+    new_ver = mock.preempt_for_new_task("task-B")
+    assert mock.task_id == "task-B"
+    assert new_ver == 1
+    assert len(mock.queued_actions) == 0
+
+
+def test_wake_word_privacy_surface_real(tmp_path: Path) -> None:
+    import numpy as np
+
+    app = create_app(str(tmp_path / "privacy.db"))
+    client = TestClient(app)
+
+    # 1. Explicit off switch stops wake listener
+    r_stop = client.post("/api/voice/wake/stop")
+    assert r_stop.status_code == 200
+    assert client.get("/api/voice/status").json()["is_listening"] is False
+
+    # 2. Voiceprint enrollment, zero raw audio files on disk, and delete_enrollment()
+    sv_path = tmp_path / "sv_privacy.json"
+    sv = SpeakerVerifier(path=sv_path, threshold=0.72)
+    t = np.linspace(0, 1.0, 16000, endpoint=False)
+    pcm = ((0.3 * np.sin(2 * np.pi * 185 * t)) * 32767).astype(np.int16).tobytes()
+    assert sv.enroll_samples([pcm, pcm])["ok"] is True
+    assert sv_path.exists()
+    assert sv.verify(pcm).verified is True
+    assert not list(tmp_path.glob("*.wav"))
+    assert not list(tmp_path.glob("*.pcm"))
+
+    sv.delete_enrollment()
+    assert not sv_path.exists()
+    assert sv.is_enrolled is False
+    assert sv.verify(pcm).enrolled is False

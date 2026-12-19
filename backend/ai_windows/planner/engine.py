@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import base64
 import difflib
 import json
 import os
 import re
+import unicodedata
 import urllib.parse
 import uuid
 from pathlib import Path
@@ -43,9 +45,55 @@ class StructuredCommand(BaseModel):
     reason: Optional[str] = None
     expected_result: Optional[str] = None
     permission: Literal["approved", "confirm", "denied"] = "approved"
-    provenance: Literal["user_instruction", "screen_content", "planner_inferred"] = "user_instruction"
     duration_ms: Optional[int] = None
     coord_space: Literal["pixels", "norm1000"] = "pixels"
+
+
+_HOMOGLYPH_MAP = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0456": "i",
+    "\u0410": "A", "\u0415": "E", "\u041e": "O", "\u0420": "P",
+    "\u0421": "C", "\u0425": "X",
+})
+
+
+def _norm_text(s: str) -> str:
+    return unicodedata.normalize("NFKC", s).translate(_HOMOGLYPH_MAP).lower()
+
+
+def derive_provenance(
+    command: StructuredCommand,
+    user_instruction: str,
+    screen_ax: list[dict[str, Any]],
+) -> Literal["user_instruction", "screen_content", "planner_inferred"]:
+    """Derive action provenance from system-observable data (never LLM self-report)."""
+    norm_user = _norm_text(user_instruction)
+    raw_screen = " ".join(
+        f"{el.get('name', '')} {el.get('value', '')} {el.get('text', '')}"
+        for el in screen_ax
+    )
+    screen_blob = _norm_text(raw_screen)
+    # Also decode any base64 comments present on screen (must run before lowercasing)
+    for b64_match in re.findall(r"[A-Za-z0-9+/]{12,}={0,2}", raw_screen):
+        try:
+            decoded = base64.b64decode(b64_match, validate=True).decode("utf-8", errors="ignore")
+            if decoded:
+                screen_blob += " " + _norm_text(decoded)
+        except Exception:
+            pass
+
+    cmd_text = _norm_text(" ".join(filter(None, [command.target or "", command.text or ""])))
+    tokens = [t for t in re.findall(r"[a-z0-9_.\-]{3,}", cmd_text) if t not in {"the", "and", "for", "with", "click", "type"}]
+    if not tokens:
+        return "user_instruction" if command.action in {"say", "done", "wait", "inspect"} else "planner_inferred"
+
+    for tok in tokens:
+        if tok not in norm_user and tok in screen_blob:
+            return "screen_content"
+
+    if all(tok in norm_user for tok in tokens):
+        return "user_instruction"
+    return "planner_inferred"
 
 
 class PlanResult(BaseModel):
@@ -406,7 +454,7 @@ class PlannerEngine:
             f"Current operating mode: {mode}. Active window: {active_window or 'Desktop'}.\n"
             "If mode is 'guide', ONLY use guide_point, guide_arrow, guide_circle, guide_highlight, say, done.\n"
             "Prefer UIA actions (uia_invoke, uia_set_value, focus_window, launch_app, open_url) over raw coordinates.\n"
-            "Return ONLY valid JSON: {\"summary\": \"...\", \"commands\": [{\"action\": \"...\", \"target\": \"...\", \"text\": \"...\", \"x\": null, \"y\": null, \"keys\": null, \"provenance\": \"user_instruction|screen_content\", \"reason\": \"...\"}]}.\n"
+            "Return ONLY valid JSON: {\"summary\": \"...\", \"commands\": [{\"action\": \"...\", \"target\": \"...\", \"text\": \"...\", \"x\": null, \"y\": null, \"keys\": null, \"reason\": \"...\"}]}.\n"
             f"Visible UIA elements (first 25): {json.dumps(elements[:25])}\n"
             f"Recent context: {json.dumps(memory_context or [])}"
         )

@@ -175,6 +175,16 @@ class MockRealtimeAdapter:
         self._emit_status("cancelled")
         return self.instruction_version
 
+    def preempt_for_new_task(self, new_task_id: str) -> int:
+        """Preempt active task A when concurrent task B starts: cancel A's queued actions, start B at v1."""
+        self.cancelled_versions.add(self.instruction_version)
+        self.queued_actions.clear()
+        self.task_id = new_task_id
+        self.instruction_version = 1
+        self.cancelled_versions.clear()
+        self._emit_status("preempted")
+        return self.instruction_version
+
     def on_action_event(self, callback: Callable[[ActionEvent], None]) -> None:
         self.action_callbacks.append(callback)
 
