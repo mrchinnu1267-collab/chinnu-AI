@@ -61,7 +61,29 @@ class TaskOrchestrator:
         self.active_task_id: Optional[str] = None
         self.active_tasks: set[str] = set()
         self._cancel_tokens: dict[str, asyncio.Event] = {}
+        self.instruction_version: int = 0
+        self.bump_ts_ns: int = 0
+        self.cancelled_versions: set[int] = set()
+        self.queued_actions: list[dict[str, Any]] = []
         self.paused = False
+
+    def preempt_for_new_task(self, new_task_id: str, reason: str = "Superseded by new task") -> dict[str, Any]:
+        """Preempt any active task: bump instruction_version, record fence timestamp, cancel & release modifiers."""
+        prev_version = self.instruction_version
+        self.cancelled_versions.add(prev_version)
+        self.instruction_version += 1
+        self.bump_ts_ns = time.monotonic_ns()
+        cancelled_ids = list(self._cancel_tokens.keys())
+        self.queued_actions.clear()
+        self.cancel_active_tasks(reason=reason)
+        self.active_task_id = new_task_id
+        self.active_tasks.add(new_task_id)
+        return {
+            "task_id": new_task_id,
+            "instruction_version": self.instruction_version,
+            "bump_ts_ns": self.bump_ts_ns,
+            "cancelled_task_ids": cancelled_ids,
+        }
 
     def cancel_active_tasks(self, reason: str = "Superseded by new instruction") -> None:
         had_active = bool(self._cancel_tokens)
@@ -129,9 +151,9 @@ class TaskOrchestrator:
         if accepted is None:
             return {"id": "", "status": "deduplicated", "result_summary": "Ignored duplicate or partial input"}
 
-        # Single active task policy: cancel any stale active task before starting new one
+        # Single active task policy: preempt any stale active task before starting new one
         if self.active_tasks:
-            self.cancel_active_tasks("Cancelled by new user instruction")
+            self.preempt_for_new_task("pending-new-task", "Cancelled by new user instruction")
 
         t_start = time.perf_counter()
         active_mode = mode or self.db.get_setting("mode", "dry-run")
@@ -148,9 +170,11 @@ class TaskOrchestrator:
             model_name=planner_cfg["model_name"],
         )
         task_id = task["id"]
+        task_version = self.instruction_version
         cancel_ev = asyncio.Event()
         self._cancel_tokens[task_id] = cancel_ev
         self.active_task_id = task_id
+        self.active_tasks.discard("pending-new-task")
         self.active_tasks.add(task_id)
         self.output_mgr.active_request_id = task_id
         self.db.update_task(task_id, status="active", started_at=time.time())
@@ -192,7 +216,12 @@ class TaskOrchestrator:
         awaiting_confirm = False
         last_agent_cursor: Optional[tuple[int, int]] = None
         for idx, cmd in enumerate(plan.commands):
-            if self.safety.emergency_stopped or cancel_ev.is_set():
+            if (
+                self.safety.emergency_stopped
+                or cancel_ev.is_set()
+                or task_version != self.instruction_version
+                or task_version in self.cancelled_versions
+            ):
                 self.db.update_task(task_id, status="cancelled", result_summary="Stopped/cancelled", finished_at=time.time())
                 self.db.log_event("task.cancelled", "Task stopped or cancelled", task_id=task_id)
                 self._cancel_tokens.pop(task_id, None)

@@ -106,21 +106,119 @@ class WindowsExecutor:
             time.sleep(0.004)
 
     @staticmethod
-    def wait_until_stable(timeout_ms: int = 2000, poll_ms: int = 50) -> dict[str, Any]:
-        """Re-observe foreground window & cursor at checkpoints until 2 consecutive polls match (or timeout)."""
-        deadline = time.perf_counter() + (timeout_ms / 1000.0)
+    def element_exists_scoped(
+        runtime_id: Optional[str] = None,
+        name: Optional[str] = None,
+    ) -> bool:
+        """Scoped UIA check inside the active foreground window (never walks full Desktop tree)."""
+        if sys.platform != "win32":
+            return True
+        if not runtime_id and not name:
+            return True
+        try:
+            user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+            hwnd = int(user32.GetForegroundWindow() or 0)
+            if hwnd == 0:
+                return False
+            import subprocess
+            cond_parts = []
+            if name:
+                safe_name = name.replace("'", "''")
+                cond_parts.append(f"$el.Current.Name -eq '{safe_name}'")
+            if runtime_id:
+                safe_rid = runtime_id.replace("'", "''")
+                cond_parts.append(f"($el.GetRuntimeId() -join '.') -eq '{safe_rid}'")
+            expr = " -and ".join(cond_parts)
+            ps = (
+                "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes; "
+                f"$w = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]{hwnd}); "
+                "if (-not $w) { 'MISSING'; exit 0 }; "
+                "$all = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition); "
+                f"foreach ($el in $all) {{ if ({expr}) {{ 'EXISTS'; exit 0 }} }}; "
+                "'MISSING'"
+            )
+            out = subprocess.check_output(
+                ["powershell", "-NoProfile", "-Command", ps],
+                text=True,
+                timeout=2.0,
+            ).strip()
+            return out == "EXISTS"
+        except Exception:
+            return False
+
+    @staticmethod
+    def wait_until_stable(
+        timeout_ms: int = 2000,
+        poll_ms: int = 50,
+        expected_window: Optional[str] = None,
+        expected_element_runtime_id: Optional[str] = None,
+        expected_element_name: Optional[str] = None,
+        expected_predicate: Optional[Any] = None,
+    ) -> dict[str, Any]:
+        """Implementation B: Wait until expected state is reached (window/element/predicate), or fail on timeout.
+
+        If no explicit expected condition is supplied, falls back to 2 consecutive unchanged
+        (active_window, cursor_pos) polls.
+        """
+        t0 = time.perf_counter()
+        deadline = t0 + (timeout_ms / 1000.0)
+        has_expectation = any([
+            expected_window,
+            expected_element_runtime_id,
+            expected_element_name,
+            expected_predicate is not None,
+        ])
         prev: Optional[tuple[str, tuple[int, int]]] = None
         polls = 0
+        last_win = ""
         while time.perf_counter() < deadline:
             polls += 1
-            cur = (WindowsExecutor.get_active_window_title(), WindowsExecutor.get_cursor_pos())
-            if prev is not None and cur == prev:
-                return {"stable": True, "polls": polls, "window": cur[0]}
-            prev = cur
+            last_win = WindowsExecutor.get_active_window_title()
+            if has_expectation:
+                ok_win = (expected_window is None) or (expected_window.lower() in last_win.lower())
+                ok_pred = (expected_predicate is None) or bool(expected_predicate())
+                ok_el = True
+                if expected_element_runtime_id or expected_element_name:
+                    ok_el = WindowsExecutor.element_exists_scoped(
+                        runtime_id=expected_element_runtime_id,
+                        name=expected_element_name,
+                    )
+                if ok_win and ok_pred and ok_el:
+                    return {
+                        "stable": True,
+                        "reason": "expected_state_reached",
+                        "polls": polls,
+                        "window": last_win,
+                        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    }
+            else:
+                cur = (last_win, WindowsExecutor.get_cursor_pos())
+                if prev is not None and cur == prev:
+                    return {
+                        "stable": True,
+                        "reason": "unchanged",
+                        "polls": polls,
+                        "window": cur[0],
+                        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    }
+                prev = cur
             time.sleep(poll_ms / 1000.0)
-        return {"stable": False, "polls": polls, "window": prev[0] if prev else ""}
+        return {
+            "stable": False,
+            "reason": "timeout",
+            "polls": polls,
+            "window": last_win,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
 
-    def execute(self, cmd: StructuredCommand, mode: str) -> ExecutionOutcome:
+    def execute(
+        self,
+        cmd: StructuredCommand,
+        mode: str,
+        expected_element_runtime_id: Optional[str] = None,
+        expected_element_name: Optional[str] = None,
+        element_checker: Optional[Any] = None,
+    ) -> ExecutionOutcome:
         t0 = time.perf_counter()
 
         if mode == "dry-run":
@@ -148,6 +246,27 @@ class WindowsExecutor:
 
         if sys.platform != "win32":
             return ExecutionOutcome(False, "WindowsExecutor requires win32", (time.perf_counter() - t0) * 1000.0)
+
+        # Safety guard: abort step before SendInput if target UIA element disappeared between plan and execute
+        if expected_element_runtime_id or expected_element_name:
+            exists = (
+                bool(element_checker(expected_element_runtime_id, expected_element_name))
+                if element_checker is not None
+                else self.element_exists_scoped(
+                    runtime_id=expected_element_runtime_id,
+                    name=expected_element_name,
+                )
+            )
+            if not exists:
+                return ExecutionOutcome(
+                    ok=False,
+                    message=(
+                        f"[ABORTED] Expected target element gone before execution "
+                        f"(runtime_id={expected_element_runtime_id}, name={expected_element_name})"
+                    ),
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    verified=False,
+                )
 
         try:
             msg = self._exec_win32(cmd)
