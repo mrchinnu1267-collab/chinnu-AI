@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import difflib
 import ipaddress
 import queue
 import re
@@ -91,12 +92,33 @@ class ChinnuWakeListener:
         "cheenu",
         "chinu",
         "chenu",
+        "chino",
+        "shinu",
+        "sheenu",
         "chin new",
+        "chin no",
         "she knew",
         "jinnu",
+        "jinu",
         "chennu",
         "tinu",
     )
+
+    @classmethod
+    def _strip_wake_word(cls, text: str) -> tuple[bool, str]:
+        low = text.lower().strip()
+        for v in cls.WAKE_VARIANTS:
+            if v in low:
+                cleaned = low.replace(v, "").strip(" ,.!?:;")
+                return True, cleaned
+        # Phonetic fuzzy check on each word (handles accent variations of 'Chinnu')
+        words = re.findall(r"[a-zA-Z]+", low)
+        for w in words:
+            if len(w) >= 4 and difflib.SequenceMatcher(None, w, "chinnu").ratio() >= 0.64:
+                cleaned = re.sub(rf"\b{re.escape(w)}\b", "", low, count=1).strip(" ,.!?:;")
+                cleaned = re.sub(r"^(hey|hi|hello|ok)\b[\s,]*", "", cleaned).strip(" ,.!?:;")
+                return True, cleaned
+        return False, text.strip()
 
     def __init__(
         self,
@@ -196,7 +218,7 @@ class ChinnuWakeListener:
                         elif in_speech:
                             speech_buf.append(chunk)
                             silence_chunks += 1
-                            if silence_chunks >= 20:  # 2.0s pause after full command
+                            if silence_chunks >= 14:  # ~1.4s pause after full command
                                 if len(speech_buf) >= 4:
                                     self._process_segment(b"".join(speech_buf), samplerate)
                                 speech_buf.clear()
@@ -246,16 +268,11 @@ class ChinnuWakeListener:
         self.on_command(cmd, lang)
 
     def _handle_utterance(self, text: str) -> None:
-        low = text.lower().strip()
         lang = detect_language(text)
         now = time.time()
 
-        matched_wake = any(v in low for v in self.WAKE_VARIANTS)
+        matched_wake, cleaned = self._strip_wake_word(text)
         if matched_wake:
-            cleaned = low
-            for v in self.WAKE_VARIANTS:
-                cleaned = cleaned.replace(v, "")
-            cleaned = cleaned.strip(" ,.!?:;")
             if not cleaned:
                 self.awaiting_command_until = now + 15.0
                 self.on_wake(lang)
