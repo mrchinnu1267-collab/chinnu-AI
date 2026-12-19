@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import deque
 import difflib
 import ipaddress
 import queue
@@ -196,6 +197,7 @@ class ChinnuWakeListener:
                     callback=_callback,
                 ):
                     speech_buf: list[bytes] = []
+                    pre_roll: deque[bytes] = deque(maxlen=7)  # 700ms pre-roll restores "Hey Chinnu"
                     in_speech = False
                     silence_chunks = 0
                     speech_threshold = 0.009
@@ -219,11 +221,14 @@ class ChinnuWakeListener:
                         rms = float(np.sqrt(np.mean(filtered * filtered)))
                         if not in_speech:
                             self.noise_floor = 0.95 * self.noise_floor + 0.05 * rms
-                        speech_threshold = max(0.009, self.noise_floor * 2.4)
+                            pre_roll.append(chunk)
+                        speech_threshold = max(0.009, self.noise_floor * 1.6)
                         level = min(1.0, rms * 10.0)
                         self.on_level(level)
 
                         if rms > speech_threshold:
+                            if not in_speech:
+                                speech_buf = list(pre_roll)
                             in_speech = True
                             silence_chunks = 0
                             speech_buf.append(chunk)
@@ -280,12 +285,7 @@ class ChinnuWakeListener:
                     temperature=0.0,
                     condition_on_previous_text=False,
                     without_timestamps=True,
-                    vad_filter=True,
-                    vad_parameters=dict(
-                        min_silence_duration_ms=500,
-                        min_speech_duration_ms=250,
-                        threshold=0.5,
-                    ),
+                    vad_filter=False,
                     no_speech_threshold=0.6,
                     compression_ratio_threshold=2.4,
                     log_prob_threshold=-1.0,
