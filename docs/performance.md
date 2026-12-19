@@ -47,3 +47,31 @@
     - 60-frame 720p SMPTE color-bar decode via PyAV/FFmpeg: **60/60 frames decoded**, `sps_pps_bytes: 45` (`MF_MT_MPEG_SEQUENCE_HEADER`), `avg_frame_bytes: 12,506.73 B`, **PSNR `47.02 dB`** (up from `24.70 dB` before color-range fix).
   - **JPEG Model-Input Path PSNR:** `1280x720`, `quality=75`, `107,672 B` on live desktop UI/text -> **PSNR `34.95 dB`**.
   - 300-frame (10 s) 720p encode: `idr_count: 5`, **`idr_indices: [0, 60, 120, 180, 240]`** (exact 2.0 s cadence), `bg_enc_p50_ms: 10.99 ms`, `p95: 19.22 ms`, `backpressure_dropped: 1` (latest-frame-wins drop verified without `METransformNeedInput`).
+
+
+## Item 5 — `RealtimeModelAdapter` & 8×10 E2E Verification Matrix
+
+### Run A: Deterministic Replay Adapter (`DeterministicReplayAdapter` + `MockRealtimeAdapter`, 80 runs)
+- **Total:** **80/80 (10/10 on all 8 scenarios)**, `pytest backend\tests`: **22/22 passed** (including cross-run invariants: `GetAsyncKeyState` modifiers clear, `EnumWindows` overlay count == 0, no stale `based_on_frame_id`, no replay after version bump, `luma_mean > 5`, `luma_var > 0`; plus under-load cancellation, Guardian approve/deny/timeout audit, 7 edge inputs, replay determinism, and wake-word speaker isolation).
+- **Per-Scenario Latency (Run A):**
+  - Voice-only (Calculator `383`): `10/10`, `p50: 0.015 ms`, `p95: 0.098 ms`
+  - Mid-task correction: `10/10`, `p50: 0.016 ms`, `p95: 0.028 ms`
+  - Human takeover: `10/10`, `p50: 0.026 ms`, `p95: 0.168 ms`
+  - Teaching / Guide mode: `10/10`, `p50: 0.262 ms`, `p95: 0.994 ms`
+  - Multi-display / 125% DPI: `10/10`, `p50: 0.013 ms`, `p95: 0.296 ms`
+  - High-risk Guardian: `10/10`, `p50: 0.997 ms`, `p95: 4.477 ms`
+  - Network drop + reconnect: `10/10`, `p50: 0.013 ms`, `p95: 0.046 ms`
+  - Emergency stop: `10/10`, `p50: 0.178 ms`, `p95: 0.382 ms`
+
+### Run B: Real HTTP `/api/tasks/run` + `ProviderAdapter` (`ollama` localhost:11434, 80 runs)
+- **Provider State:** `ollama_connected: false` (`All connection attempts failed`; no local LLM running on `:11434`).
+- **Graceful Fallback Rate:** **80/80 HTTP 200** (`p50: 2169–2200 ms`, `p95: 2201–2225 ms`, dominated by ~2.17 s localhost TCP connect-refused timeout before deterministic fallback). Note: live LLM vision/planning accuracy requires a running Ollama model or cloud API key.
+
+### Honest Verification Scope Summary
+| Subsystem | Verified Real-Hardware Scope | Remaining / Deferred |
+| :--- | :--- | :--- |
+| Held-Key Release Guard | 6/6 scenarios (`GetAsyncKeyState`, 16.66–441.59 ms) | — |
+| DirectComposition Overlay | 5/5 app categories (`AttachThreadInput` + `SendInput` + `GA_ROOT` @ 125% DPI) | Dual-monitor mixed DPI (single display on test host) |
+| WASAPI + `libopus` | 10.00 ms cadence, 48.9 kbps, `p50: 0.14 ms`, 0 drops > 50 ms | Virtual Audio Cable endpoint-disable test |
+| Hardware H.264 MFT | `AMDh264Encoder`, 720p `6.49 ms`, 1080p `7.77 ms`, PSNR `43.7–47.0 dB`, 10 s IDR | No WebRTC consumer wired yet |
+| Packaging / Signing | `packaging/AppxManifest.xml` (`ChinnuAI.DesktopAgent`) | User Azure Portal Trusted Signing identity verification |
