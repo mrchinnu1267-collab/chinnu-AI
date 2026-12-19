@@ -146,6 +146,15 @@ class SafetyGate:
                 True,
             )
 
+        if provenance == "planner_inferred" and mode == "drive" and action not in GUIDE_ONLY_ACTIONS:
+            desc = f"{action} '{target}'" if target else action
+            return SafetyVerdict(
+                "confirm",
+                f"The agent inferred {desc} without explicit user phrasing. Confirm before executing.",
+                "planner_inferred_caution",
+                True,
+            )
+
         # Hint-only pattern escalation (never relied upon as sole injection defense)
         for inj_name, inj_pat in SCREEN_INJECTION_PATTERNS:
             if (triggered_by_screen_text and inj_pat.search(triggered_by_screen_text)) or inj_pat.search(combined_text):

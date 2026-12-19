@@ -1,12 +1,52 @@
 from __future__ import annotations
 
+import base64
+import ctypes
 import json
+import sys
 import time
+from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
+
+
+class _DATA_BLOB(ctypes.Structure):
+    _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_ubyte))]
+
+
+def _dpapi_protect(raw: bytes) -> bytes:
+    if sys.platform != "win32":
+        return raw
+    crypt32 = ctypes.windll.crypt32
+    kernel32 = ctypes.windll.kernel32
+    in_buf = (ctypes.c_ubyte * len(raw))(*raw)
+    in_blob = _DATA_BLOB(len(raw), in_buf)
+    out_blob = _DATA_BLOB()
+    if not crypt32.CryptProtectData(ctypes.byref(in_blob), None, None, None, None, 0, ctypes.byref(out_blob)):
+        raise OSError("CryptProtectData failed")
+    try:
+        return bytes(ctypes.string_at(out_blob.pbData, out_blob.cbData))
+    finally:
+        kernel32.LocalFree(out_blob.pbData)
+
+
+def _dpapi_unprotect(enc: bytes) -> bytes:
+    if sys.platform != "win32":
+        return enc
+    crypt32 = ctypes.windll.crypt32
+    kernel32 = ctypes.windll.kernel32
+    in_buf = (ctypes.c_ubyte * len(enc))(*enc)
+    in_blob = _DATA_BLOB(len(enc), in_buf)
+    out_blob = _DATA_BLOB()
+    if not crypt32.CryptUnprotectData(ctypes.byref(in_blob), None, None, None, None, 0, ctypes.byref(out_blob)):
+        raise OSError("CryptUnprotectData failed")
+    try:
+        return bytes(ctypes.string_at(out_blob.pbData, out_blob.cbData))
+    finally:
+        kernel32.LocalFree(out_blob.pbData)
 
 
 DEFAULT_VOICEPRINT_PATH = Path.home() / ".ai-windows" / "voiceprint.json"
@@ -33,7 +73,12 @@ class SpeakerVerifier:
         if self.path.exists():
             try:
                 data = json.loads(self.path.read_text(encoding="utf-8"))
-                vec = np.array(data.get("embedding", []), dtype=np.float32)
+                if "dpapi_b64" in data:
+                    raw = _dpapi_unprotect(base64.b64decode(data["dpapi_b64"]))
+                    inner = json.loads(raw.decode("utf-8"))
+                    vec = np.array(inner.get("embedding", []), dtype=np.float32)
+                else:
+                    vec = np.array(data.get("embedding", []), dtype=np.float32)
                 if vec.size == 24:
                     self._embedding = vec
             except Exception:
@@ -114,15 +159,20 @@ class SpeakerVerifier:
         mean_vec = mean_vec / max(1e-6, float(np.linalg.norm(mean_vec)))
         self._embedding = mean_vec.astype(np.float32)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(
-            json.dumps({
-                "version": 1,
-                "enrolled_at": time.time(),
-                "sample_count": len(embs),
-                "embedding": [round(float(x), 6) for x in self._embedding],
-            }),
-            encoding="utf-8",
-        )
+        payload = json.dumps({
+            "version": 2,
+            "enrolled_at": time.time(),
+            "sample_count": len(embs),
+            "embedding": [round(float(x), 6) for x in self._embedding],
+        }).encode("utf-8")
+        if sys.platform == "win32":
+            enc_b64 = base64.b64encode(_dpapi_protect(payload)).decode("ascii")
+            self.path.write_text(
+                json.dumps({"version": 2, "dpapi_encrypted": True, "dpapi_b64": enc_b64}),
+                encoding="utf-8",
+            )
+        else:
+            self.path.write_bytes(payload)
         return {"ok": True, "sample_count": len(embs), "message": "Authorized speaker voice enrolled securely."}
 
     def verify(self, pcm16_bytes: bytes, samplerate: int = 16000) -> SpeakerVerificationResult:

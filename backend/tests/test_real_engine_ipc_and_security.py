@@ -204,7 +204,11 @@ def test_wake_word_privacy_surface_real(tmp_path: Path) -> None:
     pcm = ((0.3 * np.sin(2 * np.pi * 185 * t)) * 32767).astype(np.int16).tobytes()
     assert sv.enroll_samples([pcm, pcm])["ok"] is True
     assert sv_path.exists()
-    assert sv.verify(pcm).verified is True
+    raw_disk = sv_path.read_text(encoding="utf-8")
+    assert '"dpapi_encrypted": true' in raw_disk
+    assert '"embedding"' not in raw_disk
+    sv_reloaded = SpeakerVerifier(path=sv_path, threshold=0.72)
+    assert sv_reloaded.verify(pcm).verified is True
     assert not list(tmp_path.glob("*.wav"))
     assert not list(tmp_path.glob("*.pcm"))
 

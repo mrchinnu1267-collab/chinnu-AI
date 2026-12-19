@@ -64,6 +64,7 @@ class TaskOrchestrator:
         self.paused = False
 
     def cancel_active_tasks(self, reason: str = "Superseded by new instruction") -> None:
+        had_active = bool(self._cancel_tokens)
         for tid, ev in list(self._cancel_tokens.items()):
             ev.set()
             self.output_mgr.cancel_request(tid)
@@ -71,6 +72,8 @@ class TaskOrchestrator:
         self._cancel_tokens.clear()
         self.active_tasks.clear()
         self.active_task_id = None
+        if had_active:
+            self.executor.release_all_inputs_win32()
 
     async def enqueue_instruction(
         self,
