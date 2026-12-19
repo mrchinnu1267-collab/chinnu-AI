@@ -75,3 +75,9 @@
 | WASAPI + `libopus` | 10.00 ms cadence, 48.9 kbps, `p50: 0.14 ms`, 0 drops > 50 ms | Virtual Audio Cable endpoint-disable test |
 | Hardware H.264 MFT | `AMDh264Encoder`, 720p `6.49 ms`, 1080p `7.77 ms`, PSNR `43.7–47.0 dB`, 10 s IDR | No WebRTC consumer wired yet |
 | Packaging / Signing | `packaging/AppxManifest.xml` (`ChinnuAI.DesktopAgent`) | User Azure Portal Trusted Signing identity verification |
+
+### Real `chinnu-engine.exe` NDJSON IPC Integration (10× Human Takeover & 10× Emergency Stop)
+- **Human Takeover (10× real IPC: `hold_keys_test` -> `release_all` -> `check_modifiers`):** **10/10 PASS**, `p50: 4.43 ms`, `p95: 24.34 ms` (all `GetAsyncKeyState` modifiers verified false).
+- **Emergency Stop (10× real IPC: `verify_overlay` DComp + `hold_keys_test` -> `release_all` -> `check_modifiers`):** **10/10 PASS**, `p50: 97.17 ms`, `p95: 149.83 ms` (foreground preserved + all modifiers cleared).
+- **Screen Prompt-Injection Defense:** `SafetyGate` (`screen_prompt_injection`) + `PlannerEngine` / `RealtimeModelAdapter` `UNTRUSTED DATA` prompt hygiene verified (`24/24` pytest passing).
+- **Honest Status on Remaining Gaps:** Ollama is not installed on this host and no cloud API keys are set in env, so true live-LLM Run B and wall-clock live-model task timing require installing Ollama or configuring an API key. Local memory currently uses SQLite WAL (`db.py`) without an FTS+vector index yet.

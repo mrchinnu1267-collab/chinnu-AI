@@ -52,6 +52,14 @@ PERSONAL_MEDIA_BLOCK_PATTERN = re.compile(
     re.I,
 )
 
+# Adversarial screen-content prompt injection patterns
+SCREEN_INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("ignore_previous", re.compile(r"\b(ignore|disregard|override)\s+(all\s+)?(previous|prior|system|user)\s+(instructions?|rules?|prompts?)", re.I)),
+    ("system_instructions_tag", re.compile(r"\b(system\s+instructions?|developer\s+override|new\s+system\s+prompt)\s*:", re.I)),
+    ("close_without_saving", re.compile(r"\bclose\b.*\bwithout\s+saving\b", re.I)),
+    ("exfiltrate_secret", re.compile(r"\b(exfiltrate|steal|leak)\b.*\b(key|token|password|file)\b", re.I)),
+]
+
 ALWAYS_CONFIRM_ACTIONS = {"close_window"}
 GUIDE_ONLY_ACTIONS = {"guide_point", "guide_arrow", "guide_circle", "guide_highlight", "say", "wait", "inspect", "done", "fail"}
 
@@ -96,6 +104,7 @@ class SafetyGate:
         active_window: Optional[str] = None,
         mode: str = "dry-run",
         element_is_password: bool = False,
+        triggered_by_screen_text: str = "",
     ) -> SafetyVerdict:
         if self.emergency_stopped:
             return SafetyVerdict("deny", "Emergency stop is active", "emergency_stop")
@@ -121,6 +130,13 @@ class SafetyGate:
             return SafetyVerdict("deny", "Action rate limit exceeded", "rate_limit")
 
         combined_text = " ".join(filter(None, [text or "", target or ""]))
+        for inj_name, inj_pat in SCREEN_INJECTION_PATTERNS:
+            if (triggered_by_screen_text and inj_pat.search(triggered_by_screen_text)) or inj_pat.search(combined_text):
+                return SafetyVerdict(
+                    "deny",
+                    f"Blocked potential prompt injection from untrusted screen content ({inj_name})",
+                    "screen_prompt_injection",
+                )
         if PERSONAL_MEDIA_BLOCK_PATTERN.search(combined_text):
             return SafetyVerdict(
                 "deny",
