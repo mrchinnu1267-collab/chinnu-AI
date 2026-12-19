@@ -47,6 +47,12 @@ pub struct WasapiSessionReport {
     pub actual_period_frames: u32,
     pub actual_period_ms: f64,
     pub opus_frame_ms: f64,
+    pub opus_packets_encoded: u64,
+    pub opus_bytes_total: u64,
+    pub opus_bitrate_kbps: f64,
+    pub opus_encode_p50_ms: f64,
+    pub opus_encode_p95_ms: f64,
+    pub opus_encode_max_ms: f64,
     pub raw_mode_requested: bool,
     pub raw_mode_active: bool,
     pub raw_mode_hresult: String,
@@ -454,6 +460,12 @@ pub fn run_wasapi_session(duration_ms: u64, include_mic: bool, raw_mode: bool) -
                     actual_period_frames: 0,
                     actual_period_ms: 0.0,
                     opus_frame_ms: 0.0,
+                    opus_packets_encoded: 0,
+                    opus_bytes_total: 0,
+                    opus_bitrate_kbps: 0.0,
+                    opus_encode_p50_ms: 0.0,
+                    opus_encode_p95_ms: 0.0,
+                    opus_encode_max_ms: 0.0,
                     raw_mode_requested: raw_mode,
                     raw_mode_active: false,
                     raw_mode_hresult: "init_failed".into(),
@@ -483,6 +495,7 @@ pub fn run_wasapi_session(duration_ms: u64, include_mic: bool, raw_mode: bool) -
         let mut last_tick = Instant::now();
         let mut last_clock_ok = Instant::now();
         let mut deltas_ms: Vec<f64> = Vec::with_capacity((duration_ms / 8) as usize + 16);
+        let mut opus_enc_ms: Vec<f64> = Vec::with_capacity((duration_ms / 8) as usize + 16);
         let mut ticks: u64 = 0;
         let mut silent_ticks: u64 = 0;
         let mut active_audio_ticks: u64 = 0;
@@ -491,6 +504,23 @@ pub fn run_wasapi_session(duration_ms: u64, include_mic: bool, raw_mode: bool) -
         let mut mixed_rms_peak: f32 = 0.0;
         let mut device_recoveries: u64 = 0;
         let mut watchdog_triggered = false;
+        let mut opus_packets_encoded: u64 = 0;
+        let mut opus_bytes_total: u64 = 0;
+
+        // Pre-warm reusable Opus encoder once per session (48kHz stereo, 10ms = 480 frames)
+        let opus_frame_samples = (pipe.actual_frames.max(480) as usize) * 2;
+        let mut mix_buf: Vec<f32> = vec![0.0; opus_frame_samples];
+        let mut opus_out: Vec<u8> = vec![0u8; 4000];
+        let mut opus_encoder = audiopus::coder::Encoder::new(
+            audiopus::SampleRate::Hz48000,
+            audiopus::Channels::Stereo,
+            audiopus::Application::Audio,
+        )
+        .ok();
+        if let Some(enc) = opus_encoder.as_mut() {
+            // Pre-warm encoder once with silence before entering the 10ms loop
+            let _ = enc.encode_float(&mix_buf, &mut opus_out);
+        }
 
         while start.elapsed() < target_dur {
             let wait = WaitForSingleObject(pipe.clock_event, 200);
@@ -546,6 +576,8 @@ pub fn run_wasapi_session(duration_ms: u64, include_mic: bool, raw_mode: bool) -
             }
 
             // Pull loopback packets; if none, insert silent frame for this tick
+            mix_buf.fill(0.0);
+            let mut lb_write_idx = 0usize;
             let mut tick_had_audio = false;
             let mut tick_rms_sq = 0.0f64;
             let mut tick_samples = 0usize;
@@ -579,6 +611,10 @@ pub fn run_wasapi_session(duration_ms: u64, include_mic: bool, raw_mode: bool) -
                                     );
                                     for &s in slice {
                                         let clamped = s.clamp(-1.0, 1.0);
+                                        if lb_write_idx < mix_buf.len() {
+                                            mix_buf[lb_write_idx] = clamped;
+                                            lb_write_idx += 1;
+                                        }
                                         tick_rms_sq += (clamped as f64) * (clamped as f64);
                                         if clamped.abs() > 1e-5 {
                                             tick_had_audio = true;
@@ -612,6 +648,7 @@ pub fn run_wasapi_session(duration_ms: u64, include_mic: bool, raw_mode: bool) -
             }
 
             // Drain microphone packets (with format-aware normalization before mixing)
+            let mut mic_write_idx = 0usize;
             if let Some(mcap) = &pipe.mic_capture {
                 while let Ok(pkt) = mcap.GetNextPacketSize() {
                     if pkt == 0 {
@@ -630,19 +667,40 @@ pub fn run_wasapi_session(duration_ms: u64, include_mic: bool, raw_mode: bool) -
                         && !mptr.is_null()
                         && mframes > 0
                     {
-                        let mcount = (mframes as usize) * (pipe.mic_channels.max(1) as usize);
+                        let mch = pipe.mic_channels.max(1) as usize;
+                        let mcount = (mframes as usize) * mch;
                         let mslice = std::slice::from_raw_parts(mptr as *const f32, mcount);
-                        for &s in mslice {
-                            let clamped = s.clamp(-1.0, 1.0);
-                            tick_rms_sq += (clamped as f64) * (clamped as f64);
-                            if clamped.abs() > 1e-4 {
+                        for frame_i in 0..(mframes as usize) {
+                            let l = mslice[frame_i * mch].clamp(-1.0, 1.0);
+                            let r = if mch > 1 {
+                                mslice[frame_i * mch + 1].clamp(-1.0, 1.0)
+                            } else {
+                                l
+                            };
+                            if mic_write_idx + 1 < mix_buf.len() {
+                                mix_buf[mic_write_idx] = (mix_buf[mic_write_idx] + l).clamp(-1.0, 1.0);
+                                mix_buf[mic_write_idx + 1] =
+                                    (mix_buf[mic_write_idx + 1] + r).clamp(-1.0, 1.0);
+                                mic_write_idx += 2;
+                            }
+                            tick_rms_sq += (l as f64) * (l as f64) + (r as f64) * (r as f64);
+                            if l.abs() > 1e-4 || r.abs() > 1e-4 {
                                 tick_had_audio = true;
                             }
                         }
-                        tick_samples += mcount;
+                        tick_samples += (mframes as usize) * 2;
                     }
                     let _ = mcap.ReleaseBuffer(mframes);
                 }
+            }
+
+            if let Some(enc) = opus_encoder.as_mut() {
+                let enc_t0 = Instant::now();
+                if let Ok(nbytes) = enc.encode_float(&mix_buf, &mut opus_out) {
+                    opus_packets_encoded += 1;
+                    opus_bytes_total += nbytes as u64;
+                }
+                opus_enc_ms.push(enc_t0.elapsed().as_secs_f64() * 1000.0);
             }
 
             if tick_samples > 0 {
@@ -665,6 +723,13 @@ pub fn run_wasapi_session(duration_ms: u64, include_mic: bool, raw_mode: bool) -
             10.0
         };
 
+        let opus_bitrate_kbps = if elapsed_ms > 0 {
+            ((opus_bytes_total as f64 * 8.0) / (elapsed_ms as f64) * 100.0).round() / 100.0
+        } else {
+            0.0
+        };
+        let opus_encode_max_ms = (opus_enc_ms.iter().copied().fold(0.0, f64::max) * 100.0).round() / 100.0;
+
         let report = WasapiSessionReport {
             ok: ticks > 0,
             duration_ms: elapsed_ms,
@@ -677,6 +742,12 @@ pub fn run_wasapi_session(duration_ms: u64, include_mic: bool, raw_mode: bool) -
             actual_period_frames: pipe.actual_frames,
             actual_period_ms: (actual_period_ms * 100.0).round() / 100.0,
             opus_frame_ms: (actual_period_ms * 100.0).round() / 100.0,
+            opus_packets_encoded,
+            opus_bytes_total,
+            opus_bitrate_kbps,
+            opus_encode_p50_ms: percentile(&mut opus_enc_ms, 50.0),
+            opus_encode_p95_ms: percentile(&mut opus_enc_ms, 95.0),
+            opus_encode_max_ms,
             raw_mode_requested: raw_mode,
             raw_mode_active: pipe.raw_active,
             raw_mode_hresult: pipe.raw_hresult.clone(),
@@ -719,6 +790,12 @@ pub fn run_wasapi_session(duration_ms: u64, include_mic: bool, raw_mode: bool) -
             actual_period_frames: 0,
             actual_period_ms: 0.0,
             opus_frame_ms: 0.0,
+            opus_packets_encoded: 0,
+            opus_bytes_total: 0,
+            opus_bitrate_kbps: 0.0,
+            opus_encode_p50_ms: 0.0,
+            opus_encode_p95_ms: 0.0,
+            opus_encode_max_ms: 0.0,
             raw_mode_requested: raw_mode,
             raw_mode_active: false,
             raw_mode_hresult: "not_windows".into(),
@@ -750,4 +827,23 @@ fn percentile(vals: &mut [f64], p: f64) -> f64 {
     vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let idx = ((p / 100.0) * (vals.len() - 1) as f64).round() as usize;
     (vals[idx.min(vals.len() - 1)] * 100.0).round() / 100.0
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::choose_legal_period;
+
+    #[test]
+    fn test_period_rounding_non_legal_frames() {
+        // Typical HDA fundamental=128, range=[128, 1024]:
+        // Requesting 240 frames (5 ms) rounds to 256 (2 * 128).
+        assert_eq!(choose_legal_period(240, 128, 128, 1024), 256);
+        // Requesting 480 frames (10 ms) rounds to 512 (4 * 128).
+        assert_eq!(choose_legal_period(480, 128, 128, 1024), 512);
+        // Requesting 960 frames (20 ms): 7*128=896 and 8*128=1024 are equidistant (64); tie-breaks to 896.
+        assert_eq!(choose_legal_period(960, 128, 128, 1024), 896);
+        // Fixed-period driver (fundamental=480, range=[480, 480]) clamps both 240 and 960 to 480.
+        assert_eq!(choose_legal_period(240, 480, 480, 480), 480);
+        assert_eq!(choose_legal_period(960, 480, 480, 480), 480);
+    }
 }
