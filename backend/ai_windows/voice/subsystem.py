@@ -216,9 +216,20 @@ class ChinnuWakeListener:
         lang_cfg = self.language_getter()
         lang_arg = "en-IN" if lang_cfg == "auto" else lang_cfg
         try:
-            text = self._recognizer.recognize_google(audio_data, language=lang_arg)
-            if text:
-                self.last_heard = text.strip()
+            # Request top-5 hypotheses for higher wake-word and command accuracy
+            res = self._recognizer.recognize_google(audio_data, language=lang_arg, show_all=True)
+            if isinstance(res, dict) and res.get("alternative"):
+                alts = [a.get("transcript", "").strip() for a in res["alternative"] if a.get("transcript")]
+                # Prefer any alternative containing the wake word; otherwise top-1
+                chosen = next(
+                    (a for a in alts if any(v in a.lower() for v in self.WAKE_VARIANTS)),
+                    alts[0] if alts else "",
+                )
+                if chosen:
+                    self.last_heard = chosen
+                    self._handle_utterance(chosen)
+            elif isinstance(res, str) and res.strip():
+                self.last_heard = res.strip()
                 self._handle_utterance(self.last_heard)
         except sr.UnknownValueError:
             pass

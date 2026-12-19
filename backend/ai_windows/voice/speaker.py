@@ -23,7 +23,7 @@ class SpeakerVerificationResult:
 class SpeakerVerifier:
     """Local acoustic speaker enrollment & verification (no raw audio stored)."""
 
-    def __init__(self, path: Optional[Path] = None, threshold: float = 0.78) -> None:
+    def __init__(self, path: Optional[Path] = None, threshold: float = 0.72) -> None:
         self.path = path or DEFAULT_VOICEPRINT_PATH
         self.threshold = threshold
         self._embedding: Optional[np.ndarray] = None

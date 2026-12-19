@@ -150,7 +150,7 @@ export function App() {
               onClick={toggleWake}
             >
               {wakeListening ? <Mic size={13} /> : <MicOff size={13} />}
-              {wakeListening ? "Hey Chinnu: ON" : "Hey Chinnu: OFF"}
+              {wakeListening ? "Chinnu: Always ON" : "Chinnu: Paused"}
             </button>
             {health?.no_cloud && <span className="badge badge-warn">NO-CLOUD</span>}
           </div>
