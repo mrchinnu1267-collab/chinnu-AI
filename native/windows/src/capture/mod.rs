@@ -1,4 +1,5 @@
 pub mod dda;
+pub mod wgc;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use image::{codecs::jpeg::JpegEncoder, DynamicImage, ImageBuffer, Rgba};
@@ -25,41 +26,105 @@ pub struct CaptureFrame {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureAttempt {
+    pub backend: String,
+    pub ok: bool,
+    pub error: Option<String>,
+    pub stage_timings: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArbitratedCapture {
     pub backend: String,
     pub reduced_fidelity: bool,
     pub fallback_reason: Option<String>,
     pub stage_timings: Option<String>,
+    pub attempts: Vec<CaptureAttempt>,
     pub capture_ms: f64,
     pub frame: CaptureFrame,
 }
 
 pub fn capture_with_arbitration(max_edge: u32, quality: u8, hwnd_opt: Option<isize>) -> Result<ArbitratedCapture, String> {
     let t0 = Instant::now();
+    let mut attempts: Vec<CaptureAttempt> = Vec::new();
     let mut fallback_reason: Option<String> = None;
+
     if hwnd_opt.is_none() {
-        match dda::capture_dxgi_dda(max_edge, quality) {
+        // 1. Primary: WGC (Windows.Graphics.Capture)
+        match wgc::capture_wgc_primary(max_edge, quality) {
             Ok((frame, diag)) => {
+                attempts.push(CaptureAttempt {
+                    backend: "wgc".into(),
+                    ok: true,
+                    error: None,
+                    stage_timings: Some(diag.clone()),
+                });
                 return Ok(ArbitratedCapture {
-                    backend: "dxgi_dda".into(),
+                    backend: "wgc".into(),
                     reduced_fidelity: false,
                     fallback_reason: None,
                     stage_timings: Some(diag),
+                    attempts,
+                    capture_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    frame,
+                });
+            }
+            Err(e) => {
+                fallback_reason = Some(e.clone());
+                attempts.push(CaptureAttempt {
+                    backend: "wgc".into(),
+                    ok: false,
+                    error: Some(e),
+                    stage_timings: None,
+                });
+            }
+        }
+
+        // 2. Secondary: DXGI Desktop Duplication (DDA)
+        match dda::capture_dxgi_dda(max_edge, quality) {
+            Ok((frame, diag)) => {
+                attempts.push(CaptureAttempt {
+                    backend: "dxgi_dda".into(),
+                    ok: true,
+                    error: None,
+                    stage_timings: Some(diag.clone()),
+                });
+                return Ok(ArbitratedCapture {
+                    backend: "dxgi_dda".into(),
+                    reduced_fidelity: false,
+                    fallback_reason,
+                    stage_timings: Some(diag),
+                    attempts,
                     capture_ms: t0.elapsed().as_secs_f64() * 1000.0,
                     frame,
                 });
             }
             Err(reason) => {
-                fallback_reason = Some(reason);
+                fallback_reason = Some(reason.clone());
+                attempts.push(CaptureAttempt {
+                    backend: "dxgi_dda".into(),
+                    ok: false,
+                    error: Some(reason),
+                    stage_timings: None,
+                });
             }
         }
     }
+
+    // 3. Last-resort fallback: GDI BitBlt
     let frame = capture_screen(max_edge, quality, hwnd_opt)?;
+    attempts.push(CaptureAttempt {
+        backend: "gdi_bitblt_fallback".into(),
+        ok: true,
+        error: None,
+        stage_timings: None,
+    });
     Ok(ArbitratedCapture {
         backend: "gdi_bitblt_fallback".into(),
         reduced_fidelity: hwnd_opt.is_none(),
         fallback_reason,
         stage_timings: None,
+        attempts,
         capture_ms: t0.elapsed().as_secs_f64() * 1000.0,
         frame,
     })
