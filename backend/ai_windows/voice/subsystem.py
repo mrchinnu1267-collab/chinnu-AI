@@ -249,13 +249,14 @@ class ChinnuWakeListener:
         try:
             from faster_whisper import WhisperModel
             if not hasattr(self, "_fw_model") or self._fw_model is None:
-                self._fw_model = WhisperModel("tiny", device="cpu", compute_type="int8")
+                self._fw_model = WhisperModel("base", device="cpu", compute_type="int8")
             audio_f32 = np.frombuffer(raw_pcm, dtype=np.int16).astype(np.float32) / 32768.0
             segments, _info = self._fw_model.transcribe(
                 audio_f32,
                 language=lang_arg,
                 vad_filter=True,
                 beam_size=1,
+                initial_prompt="Hey Chinnu. Chinnu, open calculator, open notepad, open chrome, open youtube.",
                 condition_on_previous_text=False,
             )
             chosen = " ".join(s.text.strip() for s in segments).strip()
