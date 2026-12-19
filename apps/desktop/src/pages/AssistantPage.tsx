@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, Mic, MicOff, Send, Trash2, Volume2, X } from "lucide-react";
 import { api } from "../services/api";
 import { useAppStore } from "../stores/useAppStore";
@@ -6,8 +6,36 @@ import { useAppStore } from "../stores/useAppStore";
 export function AssistantPage() {
   const { messages, busy, mode, pendingConfirms, sendInstruction, resolveConfirm, clearMessages } = useAppStore();
   const [input, setInput] = useState("");
-  const [pttActive, setPttActive] = useState(false);
+  const [pttActive, setPttActive] = useState(true);
   const recRef = useRef<{ stop: () => void } | null>(null);
+
+  useEffect(() => {
+    let mounted = true;
+    const sync = async () => {
+      try {
+        const vs = await api.voiceStatus();
+        if (!vs.is_listening) {
+          await api.startWake();
+        }
+        if (mounted) setPttActive(true);
+      } catch {
+        // backend offline
+      }
+    };
+    sync();
+    const timer = setInterval(async () => {
+      try {
+        const vs = await api.voiceStatus();
+        if (mounted) setPttActive(Boolean(vs.is_listening));
+      } catch {
+        // ignore
+      }
+    }, 1000);
+    return () => {
+      mounted = false;
+      clearInterval(timer);
+    };
+  }, []);
 
   const toggleVoiceInput = async () => {
     if (pttActive) {
@@ -42,8 +70,8 @@ export function AssistantPage() {
             onClick={toggleVoiceInput}
             title="Toggle Voice Command Recognition"
           >
-            {pttActive ? <MicOff size={15} /> : <Mic size={15} />}
-            {pttActive ? "Stop Mic" : "Push-to-Talk"}
+            {pttActive ? <Mic size={15} /> : <MicOff size={15} />}
+            {pttActive ? "Push-to-Talk: Always ON" : "Push-to-Talk: Paused"}
           </button>
           <button className="btn" onClick={clearMessages}>
             <Trash2 size={15} /> Clear
