@@ -10,7 +10,7 @@
 | Stage | Implementation | Avg Latency (ms) | Min Latency (ms) |
 | :--- | :--- | :---: | :---: |
 | Screen Capture + Resize (1280px) + JPEG | Python `mss` + Pillow (`ScreenObserver`) | `72.13` | `33.50` |
-| Persistent WGC Capture (`CreateFreeThreaded`, 3-buf pool) | Rust Native Engine (`wgc.rs`, warm steady-state 20 frames) | `p50: 144.35` / `p95: 166.51` / `p99: 168.70` (`wait: 6.25ms`, `map: 11.05ms`) | `844.85` (cold) |
+| Persistent WGC Capture (`CreateFreeThreaded`, 3-buf pool + decoupled encoder) | Rust Native Engine (`wgc.rs`, 100 warm calls) | `p50: 0.16` / `p95: 0.64` / `p99: 1.11` (`bg_map: 9.81ms`, `bg_enc: 59.91ms`) | `710.76` (cold) |
 | Native Engine Control IPC Round-Trip | Rust Sidecar NDJSON (`ping`) | `1.255` | — |
 | Input Dedup + Instant Plan + Safety Gate | `InputProcessingManager` + `PlannerEngine` + `SafetyGate` | `0.270` | — |
 | Foreground Window + Cursor Poll | Win32 `GetForegroundWindow` + `GetCursorPos` | `0.048` | — |
