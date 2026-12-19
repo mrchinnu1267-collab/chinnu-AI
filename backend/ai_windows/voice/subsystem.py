@@ -16,6 +16,8 @@ import numpy as np
 import sounddevice as sd
 import speech_recognition as sr
 
+from ai_windows.voice.speaker import SpeakerVerifier
+
 
 VoiceState = Literal["idle", "listening", "thinking", "speaking"]
 
@@ -102,16 +104,23 @@ class ChinnuWakeListener:
         on_wake: Callable[[str], None],
         on_level: Callable[[float], None],
         language_getter: Optional[Callable[[], str]] = None,
+        is_speaking_getter: Optional[Callable[[], bool]] = None,
+        speaker_verifier: Optional[SpeakerVerifier] = None,
     ) -> None:
         self.on_command = on_command
         self.on_wake = on_wake
         self.on_level = on_level
         self.language_getter = language_getter or (lambda: "auto")
+        self.is_speaking_getter = is_speaking_getter or (lambda: False)
+        self.speaker_verifier = speaker_verifier or SpeakerVerifier()
         self._running = False
         self._thread: Optional[threading.Thread] = None
         self._audio_q: queue.Queue[bytes] = queue.Queue(maxsize=200)
         self._recognizer = sr.Recognizer()
         self.last_heard: str = ""
+        self.last_speaker_confidence: float = 1.0
+        self.last_speaker_verified: bool = True
+        self.noise_floor: float = 0.005
         self.error: Optional[str] = None
         self.awaiting_command_until: float = 0.0
         self._last_cmd_text: str = ""
@@ -160,7 +169,19 @@ class ChinnuWakeListener:
                             continue
 
                         samples = np.frombuffer(chunk, dtype=np.int16).astype(np.float32) / 32768.0
-                        rms = float(np.sqrt(np.mean(samples * samples)))
+                        # Echo avoidance: ignore mic while Chinnu is speaking
+                        if self.is_speaking_getter():
+                            speech_buf.clear()
+                            in_speech = False
+                            self.on_level(0.0)
+                            continue
+
+                        # High-pass pre-emphasis reduces low-frequency fan/cooling hum
+                        filtered = np.append(samples[0], samples[1:] - 0.95 * samples[:-1])
+                        rms = float(np.sqrt(np.mean(filtered * filtered)))
+                        if not in_speech:
+                            self.noise_floor = 0.95 * self.noise_floor + 0.05 * rms
+                        speech_threshold = max(0.009, self.noise_floor * 2.4)
                         level = min(1.0, rms * 10.0)
                         self.on_level(level)
 
@@ -186,6 +207,11 @@ class ChinnuWakeListener:
                 time.sleep(1.5)
 
     def _process_segment(self, raw_pcm: bytes, samplerate: int) -> None:
+        sv = self.speaker_verifier.verify(raw_pcm, samplerate=samplerate)
+        self.last_speaker_confidence = sv.confidence
+        self.last_speaker_verified = sv.verified
+        if sv.enrolled and not sv.verified:
+            return
         audio_data = sr.AudioData(raw_pcm, samplerate, 2)
         lang_cfg = self.language_getter()
         lang_arg = "en-IN" if lang_cfg == "auto" else lang_cfg
@@ -246,6 +272,7 @@ class VoiceSubsystem:
         self.state: VoiceState = "idle"
         self.audio_level: float = 0.0
         self.last_response: str = ""
+        self.speaker_verifier = SpeakerVerifier()
         self.wake_listener: Optional[ChinnuWakeListener] = None
 
     @staticmethod
@@ -312,6 +339,8 @@ class VoiceSubsystem:
                 on_wake=_on_wake,
                 on_level=_on_level,
                 language_getter=lambda: self.config.language,
+                is_speaking_getter=lambda: self.is_speaking,
+                speaker_verifier=self.speaker_verifier,
             )
         ok = self.wake_listener.start()
         self.is_listening = ok
@@ -374,6 +403,10 @@ class VoiceSubsystem:
             "audio_level": self.audio_level,
             "last_heard": self.wake_listener.last_heard if self.wake_listener else "",
             "last_response": self.last_response,
+            "speaker_enrolled": self.speaker_verifier.is_enrolled,
+            "speaker_confidence": self.wake_listener.last_speaker_confidence if self.wake_listener else 1.0,
+            "speaker_verified": self.wake_listener.last_speaker_verified if self.wake_listener else True,
+            "noise_floor": round(self.wake_listener.noise_floor, 4) if self.wake_listener else 0.0,
             "wake_error": self.wake_listener.error if self.wake_listener else None,
             "live_mode_active": self.config.live_mode_active,
             "ts": time.time(),

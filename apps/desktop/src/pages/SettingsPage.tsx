@@ -11,6 +11,9 @@ export function SettingsPage() {
   const [prefKey, setPrefKey] = useState("");
   const [prefNotes, setPrefNotes] = useState("");
   const [voiceLang, setVoiceLang] = useState("auto");
+  const [enrolled, setEnrolled] = useState(false);
+  const [enrolling, setEnrolling] = useState(false);
+  const [enrollMsg, setEnrollMsg] = useState("");
   const [languages, setLanguages] = useState<Array<{ code: string; name: string }>>([
     { code: "auto", name: "Auto-Detect (Google / Multilingual)" },
     { code: "en-IN", name: "English (India)" },
@@ -27,6 +30,10 @@ export function SettingsPage() {
       setVoiceLang(v.language);
       if (v.supported_languages?.length) setLanguages(v.supported_languages);
     }).catch(() => {});
+    fetch("http://127.0.0.1:8765/api/voice/enrollment")
+      .then((r) => r.json())
+      .then((d) => setEnrolled(Boolean(d.enrolled)))
+      .catch(() => {});
     loadPrefs();
   }, []);
 
@@ -112,6 +119,54 @@ export function SettingsPage() {
           >
             {settings.cloud_consent === "true" ? "Consented" : "Not Consented"}
           </button>
+        </div>
+      </div>
+
+      <div className="card stack">
+        <div className="between">
+          <div>
+            <div style={{ fontWeight: 600 }}>Authorized Speaker Verification (Voice Enrollment)</div>
+            <div className="muted">
+              {enrolled
+                ? "Enrolled: Chinnu verifies your voiceprint locally before executing commands."
+                : "Not enrolled: Say 'Hey Chinnu, open Excel' during 3s enrollment to lock to your voice."}
+            </div>
+            {enrollMsg && <div className="muted" style={{ color: "var(--accent)", marginTop: 4 }}>{enrollMsg}</div>}
+          </div>
+          <div className="row">
+            <button
+              className="btn btn-primary"
+              disabled={enrolling}
+              onClick={async () => {
+                setEnrolling(true);
+                setEnrollMsg('Speak clearly now: "Hey Chinnu, I am your authorized user" (3s)...');
+                try {
+                  const res = await fetch("http://127.0.0.1:8765/api/voice/enroll-live", { method: "POST" });
+                  const d = await res.json();
+                  setEnrolled(Boolean(d.ok));
+                  setEnrollMsg(d.message || "Enrollment finished");
+                } catch (e) {
+                  setEnrollMsg(String(e));
+                } finally {
+                  setEnrolling(false);
+                }
+              }}
+            >
+              {enrolling ? "Recording 3s..." : enrolled ? "Re-Enroll Voice" : "Enroll My Voice"}
+            </button>
+            {enrolled && (
+              <button
+                className="btn btn-danger"
+                onClick={async () => {
+                  await fetch("http://127.0.0.1:8765/api/voice/enrollment", { method: "DELETE" });
+                  setEnrolled(false);
+                  setEnrollMsg("Voice enrollment deleted.");
+                }}
+              >
+                Delete Voiceprint
+              </button>
+            )}
+          </div>
         </div>
       </div>
 

@@ -135,3 +135,47 @@ def test_personal_media_privacy_and_wake_word() -> None:
     assert cmds[-1][0] == "open notepad"
     listener._handle_utterance("Chinnu open calculator")
     assert cmds[-1][0] == "open calculator"
+
+
+def test_input_output_dedup_and_speaker_verification(tmp_path: Path) -> None:
+    import numpy as np
+    from ai_windows.brain.io_manager import InputProcessingManager, OutputManager
+    from ai_windows.voice.speaker import SpeakerVerifier
+
+    inp = InputProcessingManager(dedup_window_sec=5.0)
+    assert inp.accept("open notepad", source="voice", is_partial=True) is None
+    first = inp.accept("open notepad", source="voice", idempotency_key="k1")
+    assert first is not None
+    # Duplicate idempotency_key and duplicate text within window must be rejected
+    assert inp.accept("open notepad", source="voice", idempotency_key="k1") is None
+    assert inp.accept("open notepad", source="text") is None
+
+    out = OutputManager()
+    rec1 = out.finalize("req_1", "task_1", "Done")
+    assert rec1 is not None
+    assert out.finalize("req_1", "task_1", "Done again") is None
+    out.cancel_request("req_2")
+    assert out.finalize("req_2", "task_2", "Late chunk") is None
+
+    # Speaker verification enrollment + verify + delete
+    t = np.linspace(0, 1.0, 16000, endpoint=False)
+    voice_sig = (0.3 * np.sin(2 * np.pi * 180 * t) + 0.15 * np.sin(2 * np.pi * 360 * t) + 0.08 * np.sin(2 * np.pi * 720 * t))
+    pcm_user = (voice_sig * 32767).astype(np.int16).tobytes()
+
+    other_sig = 0.3 * np.sin(2 * np.pi * 3200 * t)
+    pcm_other = (other_sig * 32767).astype(np.int16).tobytes()
+
+    sv = SpeakerVerifier(path=tmp_path / "vp.json", threshold=0.80)
+    res_enr = sv.enroll_samples([pcm_user, pcm_user])
+    assert res_enr["ok"] is True
+    assert sv.verify(pcm_user).verified is True
+    assert sv.verify(pcm_other).verified is False
+    sv.delete_enrollment()
+    assert sv.is_enrolled is False
+
+    # Desktop-app-first & unavailable app message
+    planner = PlannerEngine()
+    p_unavail = planner.try_instant("open nonexistentappxyz999", mode="drive")
+    assert p_unavail is not None
+    assert p_unavail.commands[0].action == "say"
+    assert "not installed" in (p_unavail.commands[0].text or "")

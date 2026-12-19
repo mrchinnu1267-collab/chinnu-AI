@@ -11,6 +11,7 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
+from ai_windows.automation.app_discovery import AppDiscoveryManager
 from ai_windows.providers.adapters import ProviderAdapter
 
 
@@ -55,30 +56,10 @@ class PlannerEngine:
 
     def __init__(self) -> None:
         self.active_context: str = ""
-        self._desktop_apps_cache: Optional[dict[str, str]] = None
+        self.discovery = AppDiscoveryManager()
 
     def discover_desktop_apps(self) -> dict[str, str]:
-        if self._desktop_apps_cache is not None:
-            return self._desktop_apps_cache
-        apps: dict[str, str] = {}
-        roots = [
-            Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
-            Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
-            Path.home() / "Desktop",
-            Path.home() / "OneDrive" / "Desktop",
-        ]
-        for root in roots:
-            if not root.exists():
-                continue
-            try:
-                for p in root.rglob("*.lnk"):
-                    name = p.stem.lower().strip()
-                    if name and "uninstall" not in name:
-                        apps.setdefault(name, str(p))
-            except Exception:
-                pass
-        self._desktop_apps_cache = apps
-        return apps
+        return self.discovery.scan()
 
     APP_MAP = {
         "chrome": "chrome.exe",
@@ -327,26 +308,20 @@ class PlannerEngine:
         m_open = re.match(r"^(?:open|launch|start)\s+([a-zA-Z0-9_.\- ]+)$", text, re.I)
         if m_open:
             app_key = m_open.group(1).strip().lower()
-            # 1st Preference: Built-in Desktop Apps & Installed Start Menu / Desktop Shortcuts
-            target = self.APP_MAP.get(app_key)
+            # 1st Preference: Installed Desktop Apps (Registry App Paths + Start Menu + Built-in APP_MAP)
+            discovered = self.discovery.find_app(app_key)
+            target = discovered or self.APP_MAP.get(app_key)
             if not target:
                 close_app = difflib.get_close_matches(app_key, self.APP_MAP.keys(), n=1, cutoff=0.72)
                 if close_app:
                     target = self.APP_MAP[close_app[0]]
-            if not target:
-                desktop_apps = self.discover_desktop_apps()
-                target = desktop_apps.get(app_key)
-                if not target:
-                    close_desk = difflib.get_close_matches(app_key, desktop_apps.keys(), n=1, cutoff=0.75)
-                    if close_desk:
-                        target = desktop_apps[close_desk[0]]
             if target:
                 return PlanResult(
                     summary=f"Launch desktop app: {app_key}",
                     commands=[StructuredCommand(action="launch_app", target=target, reason=f"Open desktop application '{app_key}'")],
                     used_instant=True,
                 )
-            # 2nd Preference: Open in Chrome if not found as a desktop app
+            # 2nd Preference: Known Web App in default browser
             web_url = self.WEB_APP_MAP.get(app_key)
             if not web_url:
                 close_web = difflib.get_close_matches(app_key, self.WEB_APP_MAP.keys(), n=1, cutoff=0.72)
@@ -354,14 +329,20 @@ class PlannerEngine:
                     web_url = self.WEB_APP_MAP[close_web[0]]
             if web_url:
                 return PlanResult(
-                    summary=f"Open {app_key} in Chrome",
-                    commands=[StructuredCommand(action="open_url", target=web_url, reason=f"Open {app_key} in Chrome")],
+                    summary=f"Open {app_key} in browser",
+                    commands=[StructuredCommand(action="open_url", target=web_url, reason=f"Open {app_key} in browser")],
                     used_instant=True,
                 )
-            # Final fallback: try Windows shell first, or search in Chrome
+            # Unavailable desktop app: inform user honestly instead of opening Chrome blindly
             return PlanResult(
-                summary=f"Launch {app_key}",
-                commands=[StructuredCommand(action="launch_app", target=app_key, reason=f"Launch '{app_key}' via Windows")],
+                summary=f"Application '{app_key}' not installed",
+                commands=[
+                    StructuredCommand(
+                        action="say",
+                        text=f"'{app_key}' is not installed on your laptop. Would you like me to open a browser alternative instead?",
+                        reason=f"Desktop app '{app_key}' not found",
+                    )
+                ],
                 used_instant=True,
             )
 

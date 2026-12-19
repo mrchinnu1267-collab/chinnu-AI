@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = "Stop"
+$ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $launcher = Join-Path $root "scripts\launch-chinnu.ps1"
 $icon = Join-Path $root "apps\desktop\src-tauri\icons\icon.ico"

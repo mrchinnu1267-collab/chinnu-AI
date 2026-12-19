@@ -100,12 +100,17 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   sendInstruction: async (instruction, overrideMode) => {
     const trimmed = instruction.trim();
-    if (!trimmed) return null;
+    if (!trimmed || get().busy) return null;
     const activeMode = overrideMode || get().mode;
+    const idem = `ui_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const userMsg: ChatMessage = { id: `u_${Date.now()}`, role: "user", content: trimmed, ts: Date.now() };
     set((s) => ({ messages: [...s.messages, userMsg], busy: true }));
     try {
-      const task = await api.runTask(trimmed, activeMode);
+      const task = await api.runTask(trimmed, activeMode, "", idem);
+      if (task.status === "deduplicated") {
+        set({ busy: false });
+        return null;
+      }
       const aiMsg: ChatMessage = {
         id: `a_${Date.now()}`,
         role: "assistant",

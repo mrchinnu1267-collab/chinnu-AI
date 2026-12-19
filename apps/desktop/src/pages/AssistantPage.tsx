@@ -9,37 +9,16 @@ export function AssistantPage() {
   const [pttActive, setPttActive] = useState(false);
   const recRef = useRef<{ stop: () => void } | null>(null);
 
-  const toggleVoiceInput = () => {
+  const toggleVoiceInput = async () => {
     if (pttActive) {
       recRef.current?.stop();
+      await api.stopWake().catch(() => {});
       setPttActive(false);
       return;
     }
-    const SpeechRec = (window as unknown as Record<string, unknown>).SpeechRecognition ||
-      (window as unknown as Record<string, unknown>).webkitSpeechRecognition;
-    if (!SpeechRec) {
-      api.startWake().catch(() => {});
-      setPttActive(true);
-      return;
-    }
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const rec = new (SpeechRec as any)();
-    rec.continuous = true;
-    rec.interimResults = false;
-    rec.lang = "en-IN";
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    rec.onresult = (ev: any) => {
-      const last = ev.results[ev.results.length - 1];
-      const txt = last?.[0]?.transcript?.trim();
-      if (txt) {
-        sendInstruction(txt);
-      }
-    };
-    rec.onend = () => setPttActive(false);
-    rec.onerror = () => setPttActive(false);
-    rec.start();
-    recRef.current = rec;
-    setPttActive(true);
+    // Use centralized backend wake/voice listener so voice input never double-triggers
+    const res = await api.startWake().catch(() => ({ ok: false, is_listening: false }));
+    setPttActive(Boolean(res.is_listening));
   };
 
   const handleSubmit = async (e: React.FormEvent) => {

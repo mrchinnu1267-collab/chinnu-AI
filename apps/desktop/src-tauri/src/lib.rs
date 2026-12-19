@@ -114,9 +114,9 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(BrainState(Mutex::new(None)))
         .setup(|app| {
-            let show_i = MenuItem::with_id(app, "show", "Show AI WINDOWS", true, None::<&str>)?;
+            let show_i = MenuItem::with_id(app, "show", "Show Chinnu AI", true, None::<&str>)?;
             let stop_i = MenuItem::with_id(app, "estop", "Emergency Stop (Esc+Esc)", true, None::<&str>)?;
-            let quit_i = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let quit_i = MenuItem::with_id(app, "quit", "Exit Completely", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_i, &stop_i, &quit_i])?;
 
             let _tray = TrayIconBuilder::new()
@@ -144,6 +144,12 @@ pub fn run() {
                 })
                 .build(app)?;
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let _ = window.hide();
+                api.prevent_close();
+            }
         })
         .invoke_handler(tauri::generate_handler![
             native_capture_screen,

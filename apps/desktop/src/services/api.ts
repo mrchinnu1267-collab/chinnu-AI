@@ -34,10 +34,16 @@ export const api = {
   getModels: () => req<ModelConfig[]>("/api/models"),
   setModel: (cfg: ModelConfig) =>
     req<{ ok: boolean }>("/api/models", { method: "POST", body: JSON.stringify(cfg) }),
-  runTask: (instruction: string, mode?: OperatingMode, active_window = "") =>
+  runTask: (instruction: string, mode?: OperatingMode, active_window = "", idempotency_key?: string) =>
     req<TaskRecord>("/api/tasks/run", {
       method: "POST",
-      body: JSON.stringify({ instruction, mode, active_window }),
+      body: JSON.stringify({
+        instruction,
+        mode,
+        active_window,
+        source: "text",
+        idempotency_key: idempotency_key || `ui_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      }),
     }),
   listTasks: (status?: string) => req<TaskRecord[]>(`/api/tasks${status ? `?status=${status}` : ""}`),
   getTask: (id: string) => req<TaskRecord>(`/api/tasks/${id}`),

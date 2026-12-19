@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from ai_windows.automation.executor import WindowsExecutor
+from ai_windows.brain.io_manager import InputProcessingManager, InputSource, OutputManager
 from ai_windows.decisions.engine import DecisionEngine
 from ai_windows.planner.engine import PlannerEngine, StructuredCommand
 from ai_windows.providers.adapters import ProviderAdapter, resolve_api_key
@@ -53,10 +55,22 @@ class TaskOrchestrator:
         self.decider = decider
         self.executor = executor
         self.metrics = LatencyMetrics()
+        self.input_mgr = InputProcessingManager()
+        self.output_mgr = OutputManager()
         self.pending_confirmations: dict[str, dict[str, Any]] = {}
         self.active_task_id: Optional[str] = None
         self.active_tasks: set[str] = set()
+        self._cancel_tokens: dict[str, asyncio.Event] = {}
         self.paused = False
+
+    def cancel_active_tasks(self, reason: str = "Superseded by new instruction") -> None:
+        for tid, ev in list(self._cancel_tokens.items()):
+            ev.set()
+            self.output_mgr.cancel_request(tid)
+            self.db.update_task(tid, status="cancelled", result_summary=reason, finished_at=time.time())
+        self._cancel_tokens.clear()
+        self.active_tasks.clear()
+        self.active_task_id = None
 
     async def enqueue_instruction(
         self,
@@ -65,21 +79,19 @@ class TaskOrchestrator:
         priority: int = 1,
         elements: Optional[list[dict[str, Any]]] = None,
         active_window: str = "",
+        source: InputSource = "voice",
+        idempotency_key: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Accepts concurrent instructions even while another task is running."""
-        import asyncio
-        task_coro = self.run_instruction(
+        """Accepts one deduplicated instruction and replaces any stale active task."""
+        return await self.run_instruction(
             instruction=instruction,
             mode=mode,
             priority=priority,
             elements=elements,
             active_window=active_window,
+            source=source,
+            idempotency_key=idempotency_key,
         )
-        bg = asyncio.create_task(task_coro)
-        # Return immediately with queued acknowledgement if another task is active; otherwise await
-        if self.active_tasks:
-            return {"queued": True, "active_count": len(self.active_tasks), "instruction": instruction}
-        return await bg
 
     def _get_adapter(self, provider_id: str) -> Optional[ProviderAdapter]:
         no_cloud = self.db.get_setting("no_cloud", "false") == "true"
@@ -101,7 +113,23 @@ class TaskOrchestrator:
         priority: int = 1,
         elements: Optional[list[dict[str, Any]]] = None,
         active_window: str = "",
+        source: InputSource = "text",
+        idempotency_key: Optional[str] = None,
+        is_partial: bool = False,
     ) -> dict[str, Any]:
+        accepted = self.input_mgr.accept(
+            text=instruction,
+            source=source,
+            idempotency_key=idempotency_key,
+            is_partial=is_partial,
+        )
+        if accepted is None:
+            return {"id": "", "status": "deduplicated", "result_summary": "Ignored duplicate or partial input"}
+
+        # Single active task policy: cancel any stale active task before starting new one
+        if self.active_tasks:
+            self.cancel_active_tasks("Cancelled by new user instruction")
+
         t_start = time.perf_counter()
         active_mode = mode or self.db.get_setting("mode", "dry-run")
 
@@ -110,17 +138,20 @@ class TaskOrchestrator:
         adapter = self._get_adapter(planner_cfg["provider_id"])
 
         task = self.db.create_task(
-            instruction=instruction,
+            instruction=accepted.text,
             mode=active_mode,
             priority=priority,
             provider_id=planner_cfg["provider_id"],
             model_name=planner_cfg["model_name"],
         )
         task_id = task["id"]
+        cancel_ev = asyncio.Event()
+        self._cancel_tokens[task_id] = cancel_ev
         self.active_task_id = task_id
         self.active_tasks.add(task_id)
+        self.output_mgr.active_request_id = task_id
         self.db.update_task(task_id, status="active", started_at=time.time())
-        self.db.log_event("task.started", f"Started task in {active_mode} mode", task_id=task_id)
+        self.db.log_event("task.started", f"[{source}] Started task in {active_mode} mode", task_id=task_id)
 
         # 1. Capture screen
         t_cap = time.perf_counter()
@@ -156,9 +187,11 @@ class TaskOrchestrator:
         step_results: list[str] = []
         awaiting_confirm = False
         for idx, cmd in enumerate(plan.commands):
-            if self.safety.emergency_stopped:
-                self.db.update_task(task_id, status="cancelled", result_summary="Emergency stopped", finished_at=time.time())
-                self.db.log_event("task.cancelled", "Emergency stop triggered", task_id=task_id)
+            if self.safety.emergency_stopped or cancel_ev.is_set():
+                self.db.update_task(task_id, status="cancelled", result_summary="Stopped/cancelled", finished_at=time.time())
+                self.db.log_event("task.cancelled", "Task stopped or cancelled", task_id=task_id)
+                self._cancel_tokens.pop(task_id, None)
+                self.active_tasks.discard(task_id)
                 self.active_task_id = None
                 return self.db.get_task(task_id)  # type: ignore
 
@@ -217,13 +250,16 @@ class TaskOrchestrator:
         self.metrics.record()
 
         if not awaiting_confirm:
+            summary_text = " | ".join(step_results) if step_results else plan.summary
+            out = self.output_mgr.finalize(task_id, task_id, summary_text)
             self.db.update_task(
                 task_id,
                 status="completed",
-                result_summary=" | ".join(step_results) if step_results else plan.summary,
+                result_summary=out.text if out else summary_text,
                 finished_at=time.time(),
             )
             self.db.log_event("task.completed", plan.summary, task_id=task_id)
+            self._cancel_tokens.pop(task_id, None)
             self.active_tasks.discard(task_id)
             self.active_task_id = None
 

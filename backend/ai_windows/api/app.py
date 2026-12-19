@@ -29,6 +29,9 @@ class RunInstructionReq(BaseModel):
     priority: int = 1
     active_window: str = ""
     elements: list[dict[str, Any]] = []
+    source: str = "text"
+    idempotency_key: Optional[str] = None
+    is_partial: bool = False
 
 
 class ProviderUpsertReq(BaseModel):
@@ -206,6 +209,9 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
             priority=req.priority,
             elements=req.elements,
             active_window=req.active_window,
+            source=req.source,  # type: ignore[arg-type]
+            idempotency_key=req.idempotency_key,
+            is_partial=req.is_partial,
         )
 
     @app.post("/api/tasks/enqueue")
@@ -240,6 +246,7 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
     @app.post("/api/emergency-stop")
     def emergency_stop() -> dict[str, Any]:
         safety.trigger_emergency_stop()
+        orchestrator.cancel_active_tasks("Emergency stop activated")
         voice.interrupt_speech()
         db.log_event("safety.emergency_stop", "Global emergency stop activated")
         return {"ok": True, "emergency_stopped": True}
@@ -339,6 +346,32 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
         voice.config.language = req.value
         db.set_setting("voice_language", req.value)
         return {"ok": True, "language": req.value}
+
+    @app.get("/api/voice/enrollment")
+    def get_enrollment() -> dict[str, Any]:
+        return {
+            "enrolled": voice.speaker_verifier.is_enrolled,
+            "threshold": voice.speaker_verifier.threshold,
+        }
+
+    @app.post("/api/voice/enroll-live")
+    def enroll_live_sample(duration_sec: float = 3.0) -> dict[str, Any]:
+        """Record a short live microphone sample with user consent to enroll speaker."""
+        import sounddevice as sd
+        sr_rate = 16000
+        dur = max(1.5, min(5.0, duration_sec))
+        rec = sd.rec(int(dur * sr_rate), samplerate=sr_rate, channels=1, dtype="int16")
+        sd.wait()
+        raw = rec.tobytes()
+        # Split into 2 overlapping chunks for enrollment quality check
+        mid = len(raw) // 2
+        res = voice.speaker_verifier.enroll_samples([raw[:mid], raw[mid:], raw], samplerate=sr_rate)
+        return res
+
+    @app.delete("/api/voice/enrollment")
+    def delete_enrollment() -> dict[str, Any]:
+        voice.speaker_verifier.delete_enrollment()
+        return {"ok": True, "enrolled": False}
 
     @app.get("/api/mcp/info")
     def mcp_info() -> dict[str, Any]:
