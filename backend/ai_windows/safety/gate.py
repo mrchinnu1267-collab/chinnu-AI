@@ -35,6 +35,8 @@ CONFIRM_TEXT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("send_message", re.compile(r"\b(send\s+email|send\s+message|publish|post\s+publicly)\b", re.I)),
     ("install_software", re.compile(r"\b(winget\s+install|choco\s+install|msiexec|setup\.exe)\b", re.I)),
     ("privileged_op", re.compile(r"\b(runas|net\s+user|net\s+localgroup|bcdedit)\b", re.I)),
+    ("registry_or_service_write", re.compile(r"\b(reg\s+add|sc\s+create|sc\s+config|schtasks\s+/create)\b", re.I)),
+    ("ps_exec_bypass", re.compile(r"powershell.*-executionpolicy\s+bypass", re.I)),
 ]
 
 RISKY_ELEMENT_WORDS = re.compile(
@@ -61,7 +63,13 @@ class SafetyGate:
         self.max_actions_per_minute = max_actions_per_minute
         self.allowlist: set[str] = set()
         self.blocklist: set[str] = {"regedit.exe", "diskpart.exe", "bcdedit.exe"}
-        self.protected_windows: set[str] = {"Windows Security", "Credential Manager", "User Account Control"}
+        self.protected_windows: set[str] = {
+            "Windows Security",
+            "Credential Manager",
+            "User Account Control",
+            "Windows Defender SmartScreen",
+            "Consent UI",
+        }
         self._action_timestamps: list[float] = []
         self.emergency_stopped = False
 
@@ -105,6 +113,8 @@ class SafetyGate:
                     return SafetyVerdict("deny", f"Blocked application: {blocked}", "app_blocklist")
             for prot in self.protected_windows:
                 if prot.lower() in low_win and action not in GUIDE_ONLY_ACTIONS:
+                    if "user account control" in prot.lower() or "smartscreen" in prot.lower():
+                        return SafetyVerdict("deny", f"Guardian stop: never automate '{prot}'", "uac_smartscreen_stop")
                     return SafetyVerdict("confirm", f"Protected Windows dialog '{prot}' requires explicit approval", "protected_window", True)
 
         if not self.check_rate_limit():

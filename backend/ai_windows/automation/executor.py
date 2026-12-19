@@ -52,6 +52,48 @@ class WindowsExecutor:
         except Exception:
             return (0, 0)
 
+    @staticmethod
+    def _move_smooth_sendinput(target_x: int, target_y: int) -> None:
+        """Logarithmic/ease-out cursor motion using SendInput (avoids SetCursorPos teleport)."""
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        cur_x, cur_y = WindowsExecutor.get_cursor_pos()
+        vx = user32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
+        vy = user32.GetSystemMetrics(77)  # SM_YVIRTUALSCREEN
+        vw = max(1, user32.GetSystemMetrics(78) - 1)  # SM_CXVIRTUALSCREEN
+        vh = max(1, user32.GetSystemMetrics(79) - 1)  # SM_CYVIRTUALSCREEN
+        steps = 8
+        for i in range(1, steps + 1):
+            t = i / steps
+            ease = 1.0 - (1.0 - t) ** 2
+            ix = cur_x + (target_x - cur_x) * ease
+            iy = cur_y + (target_y - cur_y) * ease
+            nx = max(0, min(65535, round(((ix - vx) * 65535.0) / vw)))
+            ny = max(0, min(65535, round(((iy - vy) * 65535.0) / vh)))
+            # MOUSEEVENTF_MOVE (0x0001) | MOUSEEVENTF_ABSOLUTE (0x8000) | MOUSEEVENTF_VIRTUALDESK (0x4000)
+            user32.mouse_event(0xC001, nx, ny, 0, 0)
+            time.sleep(0.004)
+
+    @staticmethod
+    def _move_smooth_sendinput(target_x: int, target_y: int) -> None:
+        """Logarithmic/ease-out cursor motion using SendInput (avoids SetCursorPos teleport)."""
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        cur_x, cur_y = WindowsExecutor.get_cursor_pos()
+        vx = user32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
+        vy = user32.GetSystemMetrics(77)  # SM_YVIRTUALSCREEN
+        vw = max(1, user32.GetSystemMetrics(78) - 1)  # SM_CXVIRTUALSCREEN
+        vh = max(1, user32.GetSystemMetrics(79) - 1)  # SM_CYVIRTUALSCREEN
+        steps = 8
+        for i in range(1, steps + 1):
+            t = i / steps
+            ease = 1.0 - (1.0 - t) ** 2
+            ix = cur_x + (target_x - cur_x) * ease
+            iy = cur_y + (target_y - cur_y) * ease
+            nx = max(0, min(65535, round(((ix - vx) * 65535.0) / vw)))
+            ny = max(0, min(65535, round(((iy - vy) * 65535.0) / vh)))
+            # MOUSEEVENTF_MOVE (0x0001) | MOUSEEVENTF_ABSOLUTE (0x8000) | MOUSEEVENTF_VIRTUALDESK (0x4000)
+            user32.mouse_event(0xC001, nx, ny, 0, 0)
+            time.sleep(0.004)
+
     def execute(self, cmd: StructuredCommand, mode: str) -> ExecutionOutcome:
         t0 = time.perf_counter()
 
@@ -103,13 +145,13 @@ class WindowsExecutor:
 
         if cmd.action == "move" and cmd.x is not None and cmd.y is not None:
             px, py = self._resolve_coords(cmd)
-            user32.SetCursorPos(px, py)
-            return f"Moved cursor to ({px}, {py})"
+            self._move_smooth_sendinput(px, py)
+            return f"Moved cursor smoothly to ({px}, {py})"
 
         if cmd.action in {"click", "double_click", "right_click", "middle_click"}:
             if cmd.x is not None and cmd.y is not None:
                 px, py = self._resolve_coords(cmd)
-                user32.SetCursorPos(px, py)
+                self._move_smooth_sendinput(px, py)
                 time.sleep(0.05)
             else:
                 px, py = 0, 0

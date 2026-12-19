@@ -52,13 +52,30 @@ fn send_mouse(flags: windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FL
 }
 
 pub fn move_mouse(x: i32, y: i32) -> NativeResult {
+    move_mouse_smooth(x, y)
+}
+
+pub fn move_mouse_smooth(x: i32, y: i32) -> NativeResult {
     #[cfg(windows)]
     {
-        let (nx, ny) = to_abs_coords(x, y);
-        match send_mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, nx, ny, 0) {
-            Ok(_) => NativeResult::success(format!("Moved mouse to ({x}, {y})"), None),
-            Err(e) => NativeResult::failure(e),
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut pt = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut pt) };
+        let steps = 8;
+        for i in 1..=steps {
+            // Logarithmic/ease-out curve via SendInput (no SetCursorPos teleport)
+            let t = (i as f64) / (steps as f64);
+            let ease = 1.0 - (1.0 - t).powi(2);
+            let ix = (pt.x as f64 + ((x - pt.x) as f64) * ease).round() as i32;
+            let iy = (pt.y as f64 + ((y - pt.y) as f64) * ease).round() as i32;
+            let (nx, ny) = to_abs_coords(ix, iy);
+            if let Err(e) = send_mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, nx, ny, 0) {
+                return NativeResult::failure(e);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(4));
         }
+        NativeResult::success(format!("Moved mouse smoothly to ({x}, {y})"), None)
     }
     #[cfg(not(windows))]
     {

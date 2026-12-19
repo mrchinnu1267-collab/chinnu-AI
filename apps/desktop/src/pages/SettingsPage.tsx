@@ -171,6 +171,22 @@ export function SettingsPage() {
       </div>
 
       <div className="card stack">
+        <div style={{ fontWeight: 600 }}>Windows Platform Onboarding & Permissions</div>
+        <div className="muted">
+          • Screen Capture: Uses Windows Graphics Capture / DXGI (no system prompt required; Private Mode available).
+          <br />• Input Injection: Uses user-mode SendInput (no driver or admin required; UAC/SmartScreen prompts are never automated).
+        </div>
+        <div className="row">
+          <button
+            className="btn"
+            onClick={() => api.runTask("open ms-settings:privacy-microphone", "drive").catch(() => {})}
+          >
+            Open Windows Microphone Privacy Settings
+          </button>
+        </div>
+      </div>
+
+      <div className="card stack">
         <div style={{ fontWeight: 600 }}>Custom Instructions & App Memory</div>
         <form className="row" onSubmit={addPref}>
           <input

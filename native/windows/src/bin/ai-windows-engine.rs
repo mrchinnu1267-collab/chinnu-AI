@@ -1,0 +1,150 @@
+use ai_windows_native::{accessibility, applications, audio, capture, input, security, NativeResult};
+use serde::{Deserialize, Serialize};
+use std::io::{self, BufRead, Write};
+
+#[derive(Debug, Deserialize)]
+struct EngineRequest {
+    id: String,
+    token: String,
+    op: String,
+    #[serde(default)]
+    params: serde_json::Value,
+}
+
+#[derive(Debug, Serialize)]
+struct EngineResponse {
+    id: String,
+    ok: bool,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<serde_json::Value>,
+}
+
+fn handle(req: EngineRequest) -> EngineResponse {
+    let ok_res = |r: NativeResult| EngineResponse {
+        id: req.id.clone(),
+        ok: r.ok,
+        message: r.message,
+        data: r.data,
+    };
+
+    match req.op.as_str() {
+        "ping" => EngineResponse {
+            id: req.id,
+            ok: true,
+            message: "ai-windows-engine ready".into(),
+            data: None,
+        },
+        "capture_screen" => {
+            let max_edge = req.params["max_edge"].as_u64().unwrap_or(1280) as u32;
+            let quality = req.params["quality"].as_u64().unwrap_or(70) as u8;
+            let hwnd = req.params["hwnd"].as_i64().map(|v| v as isize);
+            match capture::capture_screen(max_edge, quality, hwnd) {
+                Ok(frame) => EngineResponse {
+                    id: req.id,
+                    ok: true,
+                    message: "Captured frame".into(),
+                    data: serde_json::to_value(frame).ok(),
+                },
+                Err(e) => EngineResponse {
+                    id: req.id,
+                    ok: false,
+                    message: e,
+                    data: None,
+                },
+            }
+        }
+        "move_smooth" => {
+            let x = req.params["x"].as_i64().unwrap_or(0) as i32;
+            let y = req.params["y"].as_i64().unwrap_or(0) as i32;
+            ok_res(input::move_mouse_smooth(x, y))
+        }
+        "click" => {
+            let x = req.params["x"].as_i64().unwrap_or(0) as i32;
+            let y = req.params["y"].as_i64().unwrap_or(0) as i32;
+            let btn = req.params["button"].as_str().unwrap_or("left");
+            let count = req.params["count"].as_u64().unwrap_or(1) as u32;
+            ok_res(input::click_mouse(x, y, btn, count))
+        }
+        "type_text" => {
+            let text = req.params["text"].as_str().unwrap_or("");
+            ok_res(input::type_text(text))
+        }
+        "release_all" => ok_res(input::release_all_inputs()),
+        "list_windows" => EngineResponse {
+            id: req.id,
+            ok: true,
+            message: "Listed windows".into(),
+            data: serde_json::to_value(applications::list_windows()).ok(),
+        },
+        "inspect_uia" => {
+            let max_el = req.params["max_elements"].as_u64().unwrap_or(40) as usize;
+            match accessibility::inspect_foreground_elements(max_el) {
+                Ok(els) => EngineResponse {
+                    id: req.id,
+                    ok: true,
+                    message: "UIA elements".into(),
+                    data: serde_json::to_value(els).ok(),
+                },
+                Err(e) => EngineResponse {
+                    id: req.id,
+                    ok: false,
+                    message: e,
+                    data: None,
+                },
+            }
+        }
+        "store_secret" => {
+            let p = req.params["provider"].as_str().unwrap_or("");
+            let s = req.params["secret"].as_str().unwrap_or("");
+            ok_res(security::store_secret(p, s))
+        }
+        "speak" => {
+            let t = req.params["text"].as_str().unwrap_or("");
+            ok_res(audio::speak_windows_tts(t, 1, 95))
+        }
+        _ => EngineResponse {
+            id: req.id,
+            ok: false,
+            message: format!("Unknown engine op: {}", req.op),
+            data: None,
+        },
+    }
+}
+
+fn main() {
+    let expected_token = std::env::var("AI_WINDOWS_ENGINE_TOKEN").unwrap_or_default();
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+
+    for line in stdin.lock().lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let resp = match serde_json::from_str::<EngineRequest>(trimmed) {
+            Ok(req) => {
+                if !expected_token.is_empty() && req.token != expected_token {
+                    EngineResponse {
+                        id: req.id,
+                        ok: false,
+                        message: "Invalid per-launch engine token".into(),
+                        data: None,
+                    }
+                } else {
+                    handle(req)
+                }
+            }
+            Err(e) => EngineResponse {
+                id: "parse_error".into(),
+                ok: false,
+                message: format!("Invalid NDJSON request: {e}"),
+                data: None,
+            },
+        };
+        if let Ok(json_line) = serde_json::to_string(&resp) {
+            let _ = writeln!(stdout, "{json_line}");
+            let _ = stdout.flush();
+        }
+    }
+}
