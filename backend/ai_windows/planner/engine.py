@@ -41,6 +41,8 @@ class StructuredCommand(BaseModel):
     keys: Optional[list[str]] = None
     target: Optional[str] = None
     reason: Optional[str] = None
+    expected_result: Optional[str] = None
+    permission: Literal["approved", "confirm", "denied"] = "approved"
     duration_ms: Optional[int] = None
     coord_space: Literal["pixels", "norm1000"] = "pixels"
 

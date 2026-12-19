@@ -153,19 +153,20 @@ class TaskOrchestrator:
         self.db.update_task(task_id, status="active", started_at=time.time())
         self.db.log_event("task.started", f"[{source}] Started task in {active_mode} mode", task_id=task_id)
 
-        # 1. Capture screen
+        # 1. OBSERVE screen & active Windows application
         t_cap = time.perf_counter()
         frame = self.observer.capture_once()
+        observed_window = active_window or self.executor.get_active_window_title()
         self.metrics.capture_ms = (time.perf_counter() - t_cap) * 1000.0
 
-        # 2. Plan (with graceful fallback to offline planner if provider is unreachable)
+        # 2. UNDERSTAND & PLAN (with graceful fallback to offline planner if provider is unreachable)
         t_inf = time.perf_counter()
         try:
             plan = await self.planner.plan(
                 instruction=instruction,
                 mode=active_mode,
                 elements=elements or [],
-                active_window=active_window,
+                active_window=observed_window,
                 image_base64=frame.jpeg_base64 if (frame and adapter) else None,
                 adapter=adapter,
                 model=planner_cfg["model_name"] if adapter else None,
@@ -177,15 +178,16 @@ class TaskOrchestrator:
                 instruction=instruction,
                 mode=active_mode,
                 elements=elements or [],
-                active_window=active_window,
+                active_window=observed_window,
                 adapter=None,
                 model=None,
             )
         self.metrics.inference_ms = (time.perf_counter() - t_inf) * 1000.0
 
-        # 3. Safety Gate + Execute each step
+        # 3. ACT + VERIFY + USER TAKEOVER CHECK
         step_results: list[str] = []
         awaiting_confirm = False
+        last_agent_cursor: Optional[tuple[int, int]] = None
         for idx, cmd in enumerate(plan.commands):
             if self.safety.emergency_stopped or cancel_ev.is_set():
                 self.db.update_task(task_id, status="cancelled", result_summary="Stopped/cancelled", finished_at=time.time())
@@ -195,13 +197,29 @@ class TaskOrchestrator:
                 self.active_task_id = None
                 return self.db.get_task(task_id)  # type: ignore
 
+            # User takeover detection in drive mode
+            if active_mode == "drive" and last_agent_cursor is not None:
+                cur_x, cur_y = self.executor.get_cursor_pos()
+                if abs(cur_x - last_agent_cursor[0]) > 45 or abs(cur_y - last_agent_cursor[1]) > 45:
+                    self.db.update_task(
+                        task_id,
+                        status="paused",
+                        result_summary="User took control of mouse; paused agent actions",
+                        finished_at=time.time(),
+                    )
+                    self.db.log_event("task.user_takeover", "Detected user mouse movement; paused automation", task_id=task_id)
+                    self._cancel_tokens.pop(task_id, None)
+                    self.active_tasks.discard(task_id)
+                    self.active_task_id = None
+                    return self.db.get_task(task_id)  # type: ignore
+
             t_saf = time.perf_counter()
             verdict = self.safety.evaluate(
                 action=cmd.action,
                 target=cmd.target,
                 text=cmd.text,
                 keys=cmd.keys,
-                active_window=active_window,
+                active_window=observed_window,
                 mode=active_mode,
             )
             self.metrics.safety_ms = (time.perf_counter() - t_saf) * 1000.0
@@ -232,6 +250,19 @@ class TaskOrchestrator:
             t_disp = time.perf_counter()
             outcome = self.executor.execute(cmd, mode=active_mode)
             self.metrics.dispatch_ms = (time.perf_counter() - t_disp) * 1000.0
+            if active_mode == "drive" and cmd.action in {"move", "click", "double_click", "right_click", "drag"}:
+                last_agent_cursor = self.executor.get_cursor_pos()
+
+            # VERIFY post-action state for mutating drive/background actions
+            verified_note = ""
+            if active_mode in {"drive", "background"} and cmd.action in {"launch_app", "open_url", "click", "hotkey"}:
+                post_frame = self.observer.capture_once(force=True)
+                post_win = self.executor.get_active_window_title()
+                if post_frame and post_frame.changed:
+                    verified_note = f" [verified: screen updated, window='{post_win or observed_window}']"
+                elif post_win and post_win != observed_window:
+                    verified_note = f" [verified: switched to '{post_win}']"
+                observed_window = post_win or observed_window
 
             self.db.add_task_step(
                 task_id,
@@ -241,10 +272,10 @@ class TaskOrchestrator:
                 cmd.model_dump(),
                 verdict.verdict,
                 "completed" if outcome.ok else "failed",
-                outcome.message,
+                outcome.message + verified_note,
                 outcome.latency_ms,
             )
-            step_results.append(outcome.message)
+            step_results.append(outcome.message + verified_note)
 
         self.metrics.total_ms = (time.perf_counter() - t_start) * 1000.0
         self.metrics.record()

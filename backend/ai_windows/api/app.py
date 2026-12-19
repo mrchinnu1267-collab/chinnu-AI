@@ -224,6 +224,20 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
             active_window=req.active_window,
         )
 
+    @app.post("/api/tasks/steer")
+    async def steer_task(req: RunInstructionReq) -> dict[str, Any]:
+        """Live steering: cancel stale active task and adapt immediately to updated instruction."""
+        orchestrator.cancel_active_tasks("Adapted to updated steering instruction")
+        return await orchestrator.run_instruction(
+            instruction=req.instruction,
+            mode=req.mode,
+            priority=req.priority,
+            elements=req.elements,
+            active_window=req.active_window,
+            source="text",
+            idempotency_key=req.idempotency_key,
+        )
+
     @app.get("/api/tasks")
     def list_tasks(status: Optional[str] = None, limit: int = 100) -> list[dict[str, Any]]:
         return db.list_tasks(status=status, limit=limit)

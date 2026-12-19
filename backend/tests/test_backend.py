@@ -179,3 +179,9 @@ def test_input_output_dedup_and_speaker_verification(tmp_path: Path) -> None:
     assert p_unavail is not None
     assert p_unavail.commands[0].action == "say"
     assert "not installed" in (p_unavail.commands[0].text or "")
+
+    # Native Windows observation helpers & live steering endpoint
+    from ai_windows.automation.executor import WindowsExecutor
+    pos = WindowsExecutor.get_cursor_pos()
+    assert isinstance(pos, tuple) and len(pos) == 2
+    assert isinstance(WindowsExecutor.get_active_window_title(), str)

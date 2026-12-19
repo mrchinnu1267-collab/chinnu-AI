@@ -21,6 +21,37 @@ class ExecutionOutcome:
 class WindowsExecutor:
     """Executes validated StructuredCommands on Windows (or simulates in dry-run/guide)."""
 
+    @staticmethod
+    def get_active_window_title() -> str:
+        if sys.platform != "win32":
+            return ""
+        try:
+            user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+            hwnd = user32.GetForegroundWindow()
+            if not hwnd:
+                return ""
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return ""
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            return buf.value
+        except Exception:
+            return ""
+
+    @staticmethod
+    def get_cursor_pos() -> tuple[int, int]:
+        if sys.platform != "win32":
+            return (0, 0)
+        try:
+            class POINT(ctypes.Structure):
+                _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+            pt = POINT()
+            ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))  # type: ignore[attr-defined]
+            return (int(pt.x), int(pt.y))
+        except Exception:
+            return (0, 0)
+
     def execute(self, cmd: StructuredCommand, mode: str) -> ExecutionOutcome:
         t0 = time.perf_counter()
 
