@@ -196,7 +196,7 @@ fn parse_vk(key: &str) -> Option<VIRTUAL_KEY> {
         "ctrl" | "control" => Some(VK_CONTROL),
         "shift" => Some(VK_SHIFT),
         "alt" | "menu" => Some(VK_MENU),
-        "win" | "super" | "meta" => Some(VK_LWIN),
+        "win" | "lwin" | "super" | "meta" => Some(VK_LWIN),
         "up" => Some(VK_UP),
         "down" => Some(VK_DOWN),
         "left" => Some(VK_LEFT),

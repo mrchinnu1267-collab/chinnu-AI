@@ -105,6 +105,21 @@ class WindowsExecutor:
             user32.mouse_event(0xC001, nx, ny, 0, 0)
             time.sleep(0.004)
 
+    @staticmethod
+    def wait_until_stable(timeout_ms: int = 2000, poll_ms: int = 50) -> dict[str, Any]:
+        """Re-observe foreground window & cursor at checkpoints until 2 consecutive polls match (or timeout)."""
+        deadline = time.perf_counter() + (timeout_ms / 1000.0)
+        prev: Optional[tuple[str, tuple[int, int]]] = None
+        polls = 0
+        while time.perf_counter() < deadline:
+            polls += 1
+            cur = (WindowsExecutor.get_active_window_title(), WindowsExecutor.get_cursor_pos())
+            if prev is not None and cur == prev:
+                return {"stable": True, "polls": polls, "window": cur[0]}
+            prev = cur
+            time.sleep(poll_ms / 1000.0)
+        return {"stable": False, "polls": polls, "window": prev[0] if prev else ""}
+
     def execute(self, cmd: StructuredCommand, mode: str) -> ExecutionOutcome:
         t0 = time.perf_counter()
 
@@ -223,7 +238,7 @@ class WindowsExecutor:
                     url = f"https://www.google.com/search?q={urllib.parse.quote_plus(cmd.target)}"
                     webbrowser.open(url)
                     return f"Desktop app '{cmd.target}' not found; opened in browser ({url})"
-            time.sleep(0.4)  # Settle wait for window/tab focus on Win11
+            WindowsExecutor.wait_until_stable(timeout_ms=2000, poll_ms=50)
             return f"Launched application '{cmd.target}'"
 
         if cmd.action == "close_window" and cmd.target:

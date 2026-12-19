@@ -156,6 +156,35 @@ fn handle(req: EngineRequest) -> EngineResponse {
             let text = req.params["text"].as_str().unwrap_or("");
             ok_res(input::type_text(text))
         }
+        "press_key" => {
+            let key = req.params["key"].as_str().unwrap_or("");
+            if key.is_empty() {
+                EngineResponse {
+                    id: req.id,
+                    ok: false,
+                    message: "Missing key parameter".into(),
+                    data: None,
+                }
+            } else {
+                ok_res(input::press_hotkey(&[key.to_string()]))
+            }
+        }
+        "hotkey" => {
+            let keys: Vec<String> = req.params["keys"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            if keys.is_empty() {
+                EngineResponse {
+                    id: req.id,
+                    ok: false,
+                    message: "Missing keys parameter".into(),
+                    data: None,
+                }
+            } else {
+                ok_res(input::press_hotkey(&keys))
+            }
+        }
         "release_all" => ok_res(input::release_all_inputs()),
         "hold_keys_test" => {
             let keys: Vec<String> = req.params["keys"]

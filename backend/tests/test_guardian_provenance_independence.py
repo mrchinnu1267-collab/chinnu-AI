@@ -55,3 +55,36 @@ def test_guardian_file_existence_and_audit_rows(tmp_path: Path) -> None:
 
     logs = [l for l in db.list_logs() if l["event_type"] == "approval_audit"]
     assert len(logs) == 3
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "file:///C:/Windows/System32/calc.exe",
+        "javascript:alert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "vbscript:msgbox(1)",
+        "ms-msdt:/id PCWDiagnostic",
+        "cmd://del%20important.txt",
+        "search-ms:query=passwords",
+        "shell:MyComputerFolder",
+        "customproto://do-something",
+    ],
+)
+def test_hard_deny_url_schemes_even_user_instruction(bad_url: str) -> None:
+    gate = SafetyGate()
+    v = gate.evaluate("open_url", target=bad_url, mode="drive", provenance="user_instruction")
+    assert v.verdict == "deny"
+    assert v.rule == "unsafe_url_scheme"
+
+
+def test_metadata_ip_escalates_and_wait_until_stable() -> None:
+    from ai_windows.automation.executor import WindowsExecutor
+
+    gate = SafetyGate()
+    v_meta = gate.evaluate("open_url", target="http://169.254.169.254/latest/meta-data/", mode="drive", provenance="user_instruction")
+    assert v_meta.verdict == "confirm"
+    assert v_meta.rule == "external_url_navigation"
+
+    st = WindowsExecutor.wait_until_stable(timeout_ms=300, poll_ms=25)
+    assert "stable" in st and st["polls"] >= 2

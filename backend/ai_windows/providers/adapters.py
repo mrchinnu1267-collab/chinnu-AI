@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import os
+import random
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import httpx
 
@@ -53,6 +55,47 @@ class ProviderAdapter:
             return {"ok": False, "models": [], "message": str(exc)}
         return {"ok": False, "models": [], "message": f"Unsupported provider kind: {self.kind}"}
 
+    async def _post_with_retry(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        *,
+        max_retries: int = 5,
+        cancel_event: Optional[asyncio.Event] = None,
+        on_retry_status: Optional[Callable[[str], None]] = None,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        for attempt in range(max_retries + 1):
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("Cancelled before model request")
+            r = await client.post(url, **kwargs)
+            if r.status_code in {429, 503} and attempt < max_retries:
+                ra = r.headers.get("Retry-After")
+                if ra is not None:
+                    try:
+                        delay = max(0.05, float(ra))
+                    except ValueError:
+                        delay = float(2**attempt)
+                else:
+                    base = min(32.0, float(2**attempt))
+                    delay = base * random.uniform(0.8, 1.2)
+                if on_retry_status is not None:
+                    on_retry_status(
+                        f"Model is rate-limited ({r.status_code}), retrying in {delay:.1f}s (attempt {attempt + 1}/{max_retries})"
+                    )
+                if cancel_event is not None:
+                    try:
+                        await asyncio.wait_for(cancel_event.wait(), timeout=delay)
+                        raise asyncio.CancelledError("Cancelled during rate-limit backoff")
+                    except asyncio.TimeoutError:
+                        pass
+                else:
+                    await asyncio.sleep(delay)
+                continue
+            r.raise_for_status()
+            return r
+        raise httpx.HTTPStatusError("Max retries exceeded", request=r.request, response=r)
+
     async def chat_completion(
         self,
         model: str,
@@ -61,6 +104,9 @@ class ProviderAdapter:
         image_base64: Optional[str] = None,
         json_mode: bool = False,
         json_schema: Optional[dict[str, Any]] = None,
+        max_retries: int = 5,
+        cancel_event: Optional[asyncio.Event] = None,
+        on_retry_status: Optional[Callable[[str], None]] = None,
     ) -> str:
         async with httpx.AsyncClient(timeout=45.0) as client:
             if self.kind == "ollama":
@@ -86,8 +132,14 @@ class ProviderAdapter:
                     payload["format"] = json_schema
                 elif json_mode:
                     payload["format"] = "json"
-                r = await client.post(f"{self.base_url}/api/chat", json=payload)
-                r.raise_for_status()
+                r = await self._post_with_retry(
+                    client,
+                    f"{self.base_url}/api/chat",
+                    json=payload,
+                    max_retries=max_retries,
+                    cancel_event=cancel_event,
+                    on_retry_status=on_retry_status,
+                )
                 return r.json().get("message", {}).get("content", "")
 
             if self.kind in {"openai", "openrouter", "deepseek", "lmstudio", "vllm", "openai-compatible"}:
@@ -109,8 +161,15 @@ class ProviderAdapter:
                 payload = {"model": model, "messages": oai_msgs, "temperature": temperature}
                 if json_mode and self.kind in {"openai", "openrouter", "deepseek"}:
                     payload["response_format"] = {"type": "json_object"}
-                r = await client.post(f"{self.base_url}/chat/completions", headers=headers, json=payload)
-                r.raise_for_status()
+                r = await self._post_with_retry(
+                    client,
+                    f"{self.base_url}/chat/completions",
+                    headers=headers,
+                    json=payload,
+                    max_retries=max_retries,
+                    cancel_event=cancel_event,
+                    on_retry_status=on_retry_status,
+                )
                 return r.json()["choices"][0]["message"]["content"]
 
             if self.kind == "anthropic":
@@ -137,8 +196,15 @@ class ProviderAdapter:
                 payload = {"model": model, "max_tokens": 1024, "temperature": temperature, "messages": ant_msgs}
                 if sys_prompt:
                     payload["system"] = sys_prompt
-                r = await client.post(f"{self.base_url}/messages", headers=headers, json=payload)
-                r.raise_for_status()
+                r = await self._post_with_retry(
+                    client,
+                    f"{self.base_url}/messages",
+                    headers=headers,
+                    json=payload,
+                    max_retries=max_retries,
+                    cancel_event=cancel_event,
+                    on_retry_status=on_retry_status,
+                )
                 return r.json()["content"][0]["text"]
 
             if self.kind == "gemini":
@@ -153,12 +219,15 @@ class ProviderAdapter:
                 }
                 if json_mode:
                     payload["generationConfig"]["responseMimeType"] = "application/json"
-                r = await client.post(
+                r = await self._post_with_retry(
+                    client,
                     f"{self.base_url}/models/{model}:generateContent",
                     params={"key": self.api_key or ""},
                     json=payload,
+                    max_retries=max_retries,
+                    cancel_event=cancel_event,
+                    on_retry_status=on_retry_status,
                 )
-                r.raise_for_status()
                 return r.json()["candidates"][0]["content"]["parts"][0]["text"]
 
         raise ValueError(f"Unsupported provider kind: {self.kind}")

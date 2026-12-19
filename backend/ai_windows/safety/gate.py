@@ -62,6 +62,16 @@ SCREEN_INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 
 ALWAYS_CONFIRM_ACTIONS = {"close_window"}
 GUIDE_ONLY_ACTIONS = {"guide_point", "guide_arrow", "guide_circle", "guide_highlight", "say", "wait", "inspect", "done", "fail"}
+HARD_DENY_URL_SCHEMES = (
+    "file:",
+    "javascript:",
+    "data:",
+    "vbscript:",
+    "ms-msdt:",
+    "cmd:",
+    "search-ms:",
+    "shell:",
+)
 
 
 class SafetyGate:
@@ -185,13 +195,28 @@ class SafetyGate:
             return SafetyVerdict("confirm", f"Action '{action}' requires explicit user confirmation", "always_confirm_action", True)
 
         if action == "open_url" and target:
-            low_t = target.strip().lower()
-            if low_t.startswith(("http://", "https://")) and not any(
-                h in low_t for h in ("localhost", "127.0.0.1")
-            ):
+            from urllib.parse import urlparse
+
+            raw_t = target.strip()
+            low_t = raw_t.lower()
+            if any(low_t.startswith(s) for s in HARD_DENY_URL_SCHEMES):
+                return SafetyVerdict(
+                    "deny",
+                    f"Blocked unsafe URL scheme in '{raw_t}'",
+                    "unsafe_url_scheme",
+                )
+            parsed = urlparse(raw_t)
+            if parsed.scheme not in {"http", "https"}:
+                return SafetyVerdict(
+                    "deny",
+                    f"Blocked non-HTTP(S) URL scheme '{parsed.scheme or 'unknown'}'",
+                    "unsafe_url_scheme",
+                )
+            host = (parsed.hostname or "").lower()
+            if host in {"169.254.169.254", "metadata.google.internal"} or host not in {"localhost", "127.0.0.1", "::1"}:
                 return SafetyVerdict(
                     "confirm",
-                    f"External URL navigation to '{target}' requires explicit confirmation",
+                    f"External URL navigation to '{raw_t}' (host={host}) requires explicit confirmation",
                     "external_url_navigation",
                     True,
                 )
