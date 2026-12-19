@@ -223,6 +223,7 @@ class WindowsExecutor:
                     url = f"https://www.google.com/search?q={urllib.parse.quote_plus(cmd.target)}"
                     webbrowser.open(url)
                     return f"Desktop app '{cmd.target}' not found; opened in browser ({url})"
+            time.sleep(0.4)  # Settle wait for window/tab focus on Win11
             return f"Launched application '{cmd.target}'"
 
         if cmd.action == "close_window" and cmd.target:

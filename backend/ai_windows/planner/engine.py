@@ -98,7 +98,7 @@ def derive_provenance(
 
 class PlanResult(BaseModel):
     summary: str
-    commands: list[StructuredCommand]
+    commands: list[StructuredCommand] = Field(..., min_length=1, max_length=10)
     used_instant: bool = False
 
 

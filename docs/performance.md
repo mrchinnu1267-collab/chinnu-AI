@@ -1,5 +1,8 @@
 # Chinnu AI — Measured Windows Performance Report
 
+> **Headline Real-Pipeline E2E (Single-Run Measured):** **`2.18–2.29 s`** from instruction to verified desktop side effect (`moondream:latest` `100% GPU` on RTX 3050 -> `derive_provenance` -> `SafetyGate` -> `chinnu-engine.exe` `SendInput` -> Windows Calculator UIA readback `CalculatorResults = "Display is 383"`).  
+> **Schema-Constrained Live Run B (`maxItems=10, minItems=1, repeat_penalty=1.3, num_ctx=4096, temperature=0.0`):** **`40/40 (100.0%)`**, `total_wall_s: 30.0 s`, `p50: 540–832 ms`, `0` timeouts, `0` JSON/Pydantic errors.
+
 ## 1. Test Environment & Methodology
 - **Platform:** Windows 11 x64 (`1920x1080` primary display, Python 3.14.11, Rust 1.100.0 release build).
 - **Methodology:** 5 sequential warm iterations per stage timed with `time.perf_counter()` in milliseconds.
