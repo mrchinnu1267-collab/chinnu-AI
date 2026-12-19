@@ -319,9 +319,9 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
         return voice.status()
 
     @app.post("/api/voice/wake/start")
-    def wake_start() -> dict[str, Any]:
+    async def wake_start() -> dict[str, Any]:
         import asyncio
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
 
         def _on_cmd(cmd_text: str, lang: str) -> None:
             async def _run() -> None:

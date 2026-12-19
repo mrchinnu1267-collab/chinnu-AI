@@ -106,6 +106,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     const userMsg: ChatMessage = { id: `u_${Date.now()}`, role: "user", content: trimmed, ts: Date.now() };
     set((s) => ({ messages: [...s.messages, userMsg], busy: true }));
     try {
+      if (get().health?.emergency_stopped) {
+        await api.clearEmergencyStop();
+      }
       const task = await api.runTask(trimmed, activeMode, "", idem);
       if (task.status === "deduplicated") {
         set({ busy: false });
