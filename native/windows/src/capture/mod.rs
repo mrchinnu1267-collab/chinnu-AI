@@ -28,26 +28,38 @@ pub struct CaptureFrame {
 pub struct ArbitratedCapture {
     pub backend: String,
     pub reduced_fidelity: bool,
+    pub fallback_reason: Option<String>,
+    pub stage_timings: Option<String>,
     pub capture_ms: f64,
     pub frame: CaptureFrame,
 }
 
 pub fn capture_with_arbitration(max_edge: u32, quality: u8, hwnd_opt: Option<isize>) -> Result<ArbitratedCapture, String> {
     let t0 = Instant::now();
+    let mut fallback_reason: Option<String> = None;
     if hwnd_opt.is_none() {
-        if let Ok(frame) = dda::capture_dxgi_dda(max_edge, quality) {
-            return Ok(ArbitratedCapture {
-                backend: "dxgi_dda".into(),
-                reduced_fidelity: false,
-                capture_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                frame,
-            });
+        match dda::capture_dxgi_dda(max_edge, quality) {
+            Ok((frame, diag)) => {
+                return Ok(ArbitratedCapture {
+                    backend: "dxgi_dda".into(),
+                    reduced_fidelity: false,
+                    fallback_reason: None,
+                    stage_timings: Some(diag),
+                    capture_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    frame,
+                });
+            }
+            Err(reason) => {
+                fallback_reason = Some(reason);
+            }
         }
     }
     let frame = capture_screen(max_edge, quality, hwnd_opt)?;
     Ok(ArbitratedCapture {
         backend: "gdi_bitblt_fallback".into(),
         reduced_fidelity: hwnd_opt.is_none(),
+        fallback_reason,
+        stage_timings: None,
         capture_ms: t0.elapsed().as_secs_f64() * 1000.0,
         frame,
     })
