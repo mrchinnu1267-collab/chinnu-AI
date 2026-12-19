@@ -468,6 +468,7 @@ class PlannerEngine:
             temperature=temperature,
             image_base64=image_base64,
             json_mode=True,
+            json_schema=PlanResult.model_json_schema(),
         )
         data = json.loads(raw)
         cmds = [StructuredCommand.model_validate(c) for c in data.get("commands", [])]

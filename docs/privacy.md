@@ -13,3 +13,7 @@
 ## 3. Personal Media & Sensitive Field Restrictions
 - `SafetyGate` enforces deterministic blocks on personal media directories (`Pictures`, `Videos`, `DCIM`, `Camera Roll`) and password/PIN/credential fields (`IsPasswordPropertyId` / `SENSITIVE_FIELD_WORDS`).
 - `SafetyGate` + `PlannerEngine` tag screen-originated instructions (`provenance="screen_content"`) as untrusted data and escalate any resulting state-changing actions to explicit Guardian confirmation.
+
+## 4. Local Memory Store (§11 MVP)
+- **What is Stored:** Task summaries (30-day default retention) and explicit user preferences (retained until deleted by the user). Raw screenshots, raw transcripts, and model chain-of-thought are never persisted in `memory_notes`.
+- **Indexing:** Indexed locally with SQLite **FTS5** keyword search only (no vector embeddings yet).

@@ -60,6 +60,7 @@ class ProviderAdapter:
         temperature: float = 0.2,
         image_base64: Optional[str] = None,
         json_mode: bool = False,
+        json_schema: Optional[dict[str, Any]] = None,
     ) -> str:
         async with httpx.AsyncClient(timeout=45.0) as client:
             if self.kind == "ollama":
@@ -75,7 +76,9 @@ class ProviderAdapter:
                     "stream": False,
                     "options": {"temperature": temperature},
                 }
-                if json_mode:
+                if json_schema is not None:
+                    payload["format"] = json_schema
+                elif json_mode:
                     payload["format"] = "json"
                 r = await client.post(f"{self.base_url}/api/chat", json=payload)
                 r.raise_for_status()

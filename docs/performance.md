@@ -94,3 +94,17 @@
   - 7. Network drop / resume: `1/10`, `p50: 10761.38 ms`, `p95: 11136.07 ms` (`9× JSONDecodeError`)
   - 8. Emergency stop: `1/10`, `p50: 9948.04 ms`, `p95: 10693.84 ms` (`9× JSONDecodeError`)
 - **Key Finding:** `moondream:latest` (1.8B CPU-only) cannot reliably produce strict JSON action plans (~10.5 s/frame, 87.5% `JSONDecodeError`); production local vision planning requires a larger instruction-tuned VLM (`qwen2.5vl:7b`) or cloud provider (`OpenAI`/`Anthropic`/`Gemini`), with `TaskOrchestrator`'s instant grammar as fallback.
+
+### Live Run B Delta — Schema-Constrained Decoding (`format=PlanResult.model_json_schema()`, `100% GPU`, `8×5 = 40` calls, `total_wall_s: 109.33 s`)
+- **Ollama Hardware:** `ollama ps` confirmed `moondream:latest` running at **`100% GPU`** (`1.2 GB`, `llamacpp`).
+- **Pass Rate Delta:** Jumped from **`7/80 (8.75%)`** (free-form JSON) to **`33/40 (82.5%)`** (schema-constrained GBNF).
+- **Latency Delta:** `p50` dropped from `~10,500 ms` to **`1,007–1,180 ms`** on 7/8 scenarios (`~10×` faster).
+  - 1. Voice-only: `4/5`, `p50: 1038.50 ms`, `p95: 10018.03 ms` (`1× JSONDecodeError`)
+  - 2. Mid-task correction: `5/5`, `p50: 1064.53 ms`, `p95: 1083.38 ms`
+  - 3. Human takeover: `4/5`, `p50: 1117.69 ms`, `p95: 9768.91 ms` (`1× JSONDecodeError`)
+  - 4. Teaching / Guide mode: `4/5`, `p50: 1180.89 ms`, `p95: 9757.86 ms` (`1× JSONDecodeError`)
+  - 5. Multi-display / DPI: `5/5`, `p50: 1007.00 ms`, `p95: 1029.86 ms`
+  - 6. High-risk Guardian: `4/5`, `p50: 1123.93 ms`, `p95: 9806.79 ms` (`1× JSONDecodeError`)
+  - 7. Network drop / resume: `2/5`, `p50: 9707.24 ms`, `p95: 9764.93 ms` (`3× JSONDecodeError`)
+  - 8. Emergency stop: `5/5`, `p50: 1147.11 ms`, `p95: 1738.91 ms`
+- **Target Architecture Decision (Option C — Hybrid):** Because HTTP vision planning takes `~1.08 s` even at `100% GPU` (above the `300 ms` per-frame budget), Chinnu AI uses **Option C (Hybrid)**: plan once (`~1.08 s`), execute deterministic UIA/`SendInput` steps in `chinnu-engine.exe` (`< 10 ms/step`), and verify at key checkpoints (2–3 model calls per task), with `RealtimeModelAdapter` ready for streaming cloud endpoints.
