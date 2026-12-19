@@ -80,6 +80,12 @@ fn handle(req: EngineRequest) -> EngineResponse {
             data: serde_json::to_value(input::release_guard::check_modifiers()).ok(),
         },
         "verify_overlay" => ok_res(overlay::verify_click_through_overlay()),
+        "verify_overlay_focus_steal" => {
+            let x = req.params["x"].as_i64().unwrap_or(500) as i32;
+            let y = req.params["y"].as_i64().unwrap_or(500) as i32;
+            let send_click = req.params["send_click"].as_bool().unwrap_or(true);
+            ok_res(overlay::verify_overlay_focus_steal(x, y, send_click))
+        }
         "probe_wasapi" => {
             let st = audio::wasapi_loopback::probe_wasapi_endpoints();
             EngineResponse {
