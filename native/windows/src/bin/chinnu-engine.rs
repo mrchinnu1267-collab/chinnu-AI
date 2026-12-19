@@ -1,4 +1,4 @@
-use ai_windows_native::{accessibility, applications, audio, capture, input, security, NativeResult};
+use ai_windows_native::{accessibility, applications, audio, capture, input, overlay, security, NativeResult};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, Write};
 
@@ -52,6 +52,41 @@ fn handle(req: EngineRequest) -> EngineResponse {
                     message: e,
                     data: None,
                 },
+            }
+        }
+        "capture_fast" => {
+            let max_edge = req.params["max_edge"].as_u64().unwrap_or(1280) as u32;
+            let quality = req.params["quality"].as_u64().unwrap_or(70) as u8;
+            let hwnd = req.params["hwnd"].as_i64().map(|v| v as isize);
+            match capture::capture_with_arbitration(max_edge, quality, hwnd) {
+                Ok(arb) => EngineResponse {
+                    id: req.id,
+                    ok: true,
+                    message: format!("Captured via {} in {:.2} ms", arb.backend, arb.capture_ms),
+                    data: serde_json::to_value(arb).ok(),
+                },
+                Err(e) => EngineResponse {
+                    id: req.id,
+                    ok: false,
+                    message: e,
+                    data: None,
+                },
+            }
+        }
+        "check_modifiers" => EngineResponse {
+            id: req.id,
+            ok: true,
+            message: "Modifier state".into(),
+            data: serde_json::to_value(input::release_guard::check_modifiers()).ok(),
+        },
+        "verify_overlay" => ok_res(overlay::verify_click_through_overlay()),
+        "probe_wasapi" => {
+            let st = audio::wasapi_loopback::probe_wasapi_endpoints();
+            EngineResponse {
+                id: req.id,
+                ok: st.render_loopback_available || st.capture_mic_available,
+                message: st.message.clone(),
+                data: serde_json::to_value(st).ok(),
             }
         }
         "move_smooth" => {

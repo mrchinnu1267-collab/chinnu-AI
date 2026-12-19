@@ -3,6 +3,7 @@ pub mod applications;
 pub mod audio;
 pub mod capture;
 pub mod input;
+pub mod overlay;
 pub mod security;
 
 use serde::{Deserialize, Serialize};
@@ -30,5 +31,29 @@ impl NativeResult {
             message: message.into(),
             data: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_release_guard_and_modifiers_clear() {
+        {
+            let _guard = input::release_guard::ReleaseGuard;
+        }
+        let mods = input::release_guard::check_modifiers();
+        assert!(!mods.ctrl && !mods.alt && !mods.win);
+    }
+
+    #[test]
+    fn test_wasapi_and_overlay_and_capture_arbiter() {
+        let wasapi = audio::wasapi_loopback::probe_wasapi_endpoints();
+        assert_eq!(wasapi.sample_rate_hz, 48000);
+        let ov = overlay::verify_click_through_overlay();
+        assert!(ov.ok, "Overlay failed: {}", ov.message);
+        let cap = capture::capture_with_arbitration(1280, 70, None);
+        assert!(cap.is_ok(), "Capture arbiter failed: {:?}", cap.err());
     }
 }

@@ -1,3 +1,5 @@
+pub mod release_guard;
+
 use crate::NativeResult;
 
 #[cfg(windows)]

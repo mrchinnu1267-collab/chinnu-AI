@@ -1,7 +1,10 @@
+pub mod dda;
+
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use image::{codecs::jpeg::JpegEncoder, DynamicImage, ImageBuffer, Rgba};
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
+use std::time::Instant;
 
 #[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
@@ -19,6 +22,35 @@ pub struct CaptureFrame {
     pub height: u32,
     pub jpeg_base64: String,
     pub luma_hash: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArbitratedCapture {
+    pub backend: String,
+    pub reduced_fidelity: bool,
+    pub capture_ms: f64,
+    pub frame: CaptureFrame,
+}
+
+pub fn capture_with_arbitration(max_edge: u32, quality: u8, hwnd_opt: Option<isize>) -> Result<ArbitratedCapture, String> {
+    let t0 = Instant::now();
+    if hwnd_opt.is_none() {
+        if let Ok(frame) = dda::capture_dxgi_dda(max_edge, quality) {
+            return Ok(ArbitratedCapture {
+                backend: "dxgi_dda".into(),
+                reduced_fidelity: false,
+                capture_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                frame,
+            });
+        }
+    }
+    let frame = capture_screen(max_edge, quality, hwnd_opt)?;
+    Ok(ArbitratedCapture {
+        backend: "gdi_bitblt_fallback".into(),
+        reduced_fidelity: hwnd_opt.is_none(),
+        capture_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        frame,
+    })
 }
 
 pub fn capture_screen(max_edge: u32, quality: u8, hwnd_opt: Option<isize>) -> Result<CaptureFrame, String> {

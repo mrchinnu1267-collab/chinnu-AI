@@ -1,3 +1,5 @@
+pub mod wasapi_loopback;
+
 use crate::NativeResult;
 use std::process::Command;
 
