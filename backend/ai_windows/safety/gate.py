@@ -184,6 +184,18 @@ class SafetyGate:
         if action in ALWAYS_CONFIRM_ACTIONS:
             return SafetyVerdict("confirm", f"Action '{action}' requires explicit user confirmation", "always_confirm_action", True)
 
+        if action == "open_url" and target:
+            low_t = target.strip().lower()
+            if low_t.startswith(("http://", "https://")) and not any(
+                h in low_t for h in ("localhost", "127.0.0.1")
+            ):
+                return SafetyVerdict(
+                    "confirm",
+                    f"External URL navigation to '{target}' requires explicit confirmation",
+                    "external_url_navigation",
+                    True,
+                )
+
         for rule_name, pat in CONFIRM_TEXT_PATTERNS:
             if pat.search(combined_text):
                 return SafetyVerdict("confirm", f"High-impact operation ({rule_name}) requires confirmation", rule_name, True)
