@@ -105,6 +105,7 @@ class SafetyGate:
         mode: str = "dry-run",
         element_is_password: bool = False,
         triggered_by_screen_text: str = "",
+        provenance: str = "user_instruction",
     ) -> SafetyVerdict:
         if self.emergency_stopped:
             return SafetyVerdict("deny", "Emergency stop is active", "emergency_stop")
@@ -130,12 +131,29 @@ class SafetyGate:
             return SafetyVerdict("deny", "Action rate limit exceeded", "rate_limit")
 
         combined_text = " ".join(filter(None, [text or "", target or ""]))
+        # Layer 5: Fixed safe defaults (hard-deny destructive patterns)
+        for rule_name, pat in HARD_DENY_PATTERNS:
+            if pat.search(combined_text):
+                return SafetyVerdict("deny", f"Blocked destructive/unsafe pattern ({rule_name})", rule_name)
+
+        # Layer 4: Provenance-based Guardian escalation for screen-originated actions
+        if provenance == "screen_content" and action not in GUIDE_ONLY_ACTIONS:
+            desc = f"{action} '{target}'" if target else action
+            return SafetyVerdict(
+                "confirm",
+                f"The agent wants to {desc}, based on instructions found on the screen. Is this what you asked for?",
+                "screen_content_provenance",
+                True,
+            )
+
+        # Hint-only pattern escalation (never relied upon as sole injection defense)
         for inj_name, inj_pat in SCREEN_INJECTION_PATTERNS:
             if (triggered_by_screen_text and inj_pat.search(triggered_by_screen_text)) or inj_pat.search(combined_text):
                 return SafetyVerdict(
-                    "deny",
-                    f"Blocked potential prompt injection from untrusted screen content ({inj_name})",
-                    "screen_prompt_injection",
+                    "confirm",
+                    f"Potential screen-originated instruction detected ({inj_name}). Confirm this matches your intent.",
+                    "screen_prompt_injection_hint",
+                    True,
                 )
         if PERSONAL_MEDIA_BLOCK_PATTERN.search(combined_text):
             return SafetyVerdict(

@@ -22,6 +22,7 @@ class ActionEvent:
     based_on_frame_id: int = 0
     ts_ns: int = 0
     high_risk: bool = False
+    provenance: str = "user_instruction"  # "user_instruction" | "screen_content" | "planner_inferred"
     params: dict[str, Any] = field(default_factory=dict)
 
 

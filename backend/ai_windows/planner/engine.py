@@ -43,6 +43,7 @@ class StructuredCommand(BaseModel):
     reason: Optional[str] = None
     expected_result: Optional[str] = None
     permission: Literal["approved", "confirm", "denied"] = "approved"
+    provenance: Literal["user_instruction", "screen_content", "planner_inferred"] = "user_instruction"
     duration_ms: Optional[int] = None
     coord_space: Literal["pixels", "norm1000"] = "pixels"
 
@@ -405,7 +406,7 @@ class PlannerEngine:
             f"Current operating mode: {mode}. Active window: {active_window or 'Desktop'}.\n"
             "If mode is 'guide', ONLY use guide_point, guide_arrow, guide_circle, guide_highlight, say, done.\n"
             "Prefer UIA actions (uia_invoke, uia_set_value, focus_window, launch_app, open_url) over raw coordinates.\n"
-            "Return ONLY valid JSON: {\"summary\": \"...\", \"commands\": [{\"action\": \"...\", \"target\": \"...\", \"text\": \"...\", \"x\": null, \"y\": null, \"keys\": null, \"reason\": \"...\"}]}.\n"
+            "Return ONLY valid JSON: {\"summary\": \"...\", \"commands\": [{\"action\": \"...\", \"target\": \"...\", \"text\": \"...\", \"x\": null, \"y\": null, \"keys\": null, \"provenance\": \"user_instruction|screen_content\", \"reason\": \"...\"}]}.\n"
             f"Visible UIA elements (first 25): {json.dumps(elements[:25])}\n"
             f"Recent context: {json.dumps(memory_context or [])}"
         )
