@@ -126,3 +126,7 @@
 - **Verified:** Deterministic state machine & 80/80 Replay Run A, `chinnu-engine.exe` NDJSON IPC (human takeover `3.83 ms`, emergency stop `97.17 ms`), DComp 5-app click-through overlay, WASAPI 10 ms + `libopus` 48.9 kbps, GPU H.264 MFT (43.7–47.0 dB PSNR), 20-variant non-circular provenance defense, DPAPI voiceprint, FTS5 memory store, and `moondream+Option C` at `92.5%` schema-valid JSON (`p50: 685–787 ms`).
 - **Not Verified / Not Claimed:** `<= 300 ms` real-time per-frame perception, mid-task visual re-planning during a fixed multi-step plan, or live cloud API (`Gemini 2.0 Flash` / `Claude Haiku` / `GPT-4o-mini`) accuracy.
 - **`RealtimeModelAdapter` Status:** Currently unused in the Option C HTTP-hybrid path; reserved for future Option B streaming cloud adapters (OpenAI Realtime / Gemini Live).
+
+### Run B `num_predict=512` Check & Real-Desktop Side-Effect E2E
+- **`num_predict=512` (`8×5 = 40` calls, `total_wall_s: 63.41 s`):** `28/40 (70.0%)`, `p50: 601–955 ms` — increasing `num_predict` to 512 exposed that `moondream:latest` (1.8B) enters a token-repetition loop on unbounded `commands` arrays (`{"action": "close_window", ...}` repeated until `512` tokens).
+- **Plan-Valid vs Task-Completed:** Previous `37/40` measured plan-valid JSON only. We subsequently ran **Real Model (`moondream:latest`) → `SafetyGate` → Real `chinnu-engine.exe` `SendInput` → Real Windows Calculator UIA**: `model_ms: 1370.87 ms`, `model_plan_valid: true`, `wall_ms: 2290.09 ms`, UIA readback confirmed `383`.

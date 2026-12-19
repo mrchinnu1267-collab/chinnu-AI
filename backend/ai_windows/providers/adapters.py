@@ -75,7 +75,7 @@ class ProviderAdapter:
                     "messages": ollama_msgs,
                     "stream": False,
                     "keep_alive": -1,
-                    "options": {"temperature": temperature, "num_predict": 256},
+                    "options": {"temperature": temperature, "num_predict": 512},
                 }
                 if json_schema is not None:
                     payload["format"] = json_schema
