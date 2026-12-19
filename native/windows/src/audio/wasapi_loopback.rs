@@ -518,6 +518,7 @@ pub fn run_wasapi_session(duration_ms: u64, include_mic: bool, raw_mode: bool) -
         )
         .ok();
         if let Some(enc) = opus_encoder.as_mut() {
+            let _ = enc.set_bitrate(audiopus::Bitrate::BitsPerSecond(48_000));
             // Pre-warm encoder once with silence before entering the 10ms loop
             let _ = enc.encode_float(&mix_buf, &mut opus_out);
         }

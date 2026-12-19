@@ -1,4 +1,5 @@
 pub mod dda;
+pub mod h264_mft;
 pub mod wgc;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};

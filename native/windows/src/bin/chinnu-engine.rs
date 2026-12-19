@@ -107,6 +107,20 @@ fn handle(req: EngineRequest) -> EngineResponse {
                 data: serde_json::to_value(rep).ok(),
             }
         }
+        "benchmark_h264_mft" => {
+            let width = req.params["width"].as_u64().unwrap_or(1280) as u32;
+            let height = req.params["height"].as_u64().unwrap_or(720) as u32;
+            let fps = req.params["fps"].as_u64().unwrap_or(30) as u32;
+            let frames = req.params["frames"].as_u64().unwrap_or(60) as u32;
+            let bitrate_bps = req.params["bitrate_bps"].as_u64().unwrap_or(3_000_000) as u32;
+            let rep = capture::h264_mft::benchmark_h264_mft(width, height, fps, frames, bitrate_bps);
+            EngineResponse {
+                id: req.id,
+                ok: rep.ok,
+                message: rep.message.clone(),
+                data: serde_json::to_value(rep).ok(),
+            }
+        }
         "move_smooth" => {
             let x = req.params["x"].as_i64().unwrap_or(0) as i32;
             let y = req.params["y"].as_i64().unwrap_or(0) as i32;
