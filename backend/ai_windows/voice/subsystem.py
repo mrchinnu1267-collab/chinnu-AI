@@ -66,7 +66,7 @@ class VoiceConfig:
     assistant_name: str = "Chinnu"
     wake_word_enabled: bool = True
     language: str = "auto"
-    stt_backend: str = "google"
+    stt_backend: str = "faster-whisper"
     whisper_url: str = "http://127.0.0.1:8080/inference"
     tts_backend: str = "windows-sapi"
     tts_rate: int = 1
@@ -87,7 +87,10 @@ class ChinnuWakeListener:
         "hi chinnu",
         "hello chinnu",
         "ok chinnu",
+        "okay chinnu",
         "chinnu",
+        "china",
+        "shinnu",
         "chinna",
         "cheenu",
         "chinu",
@@ -106,17 +109,24 @@ class ChinnuWakeListener:
 
     @classmethod
     def _strip_wake_word(cls, text: str) -> tuple[bool, str]:
-        low = text.lower().strip()
-        for v in cls.WAKE_VARIANTS:
-            if v in low:
-                cleaned = low.replace(v, "").strip(" ,.!?:;")
-                return True, cleaned
+        low = re.sub(r"[^\w\s]", " ", text.lower())
+        low = re.sub(r"\s+", " ", low).strip()
+        for v in sorted(cls.WAKE_VARIANTS, key=len, reverse=True):
+            if low == v:
+                return True, ""
+            if low.startswith(v + " "):
+                return True, low[len(v) + 1:].strip()
+            pos = low.find(" " + v + " ")
+            if pos != -1:
+                return True, (low[:pos] + " " + low[pos + len(v) + 2:]).strip()
+            if low.endswith(" " + v):
+                return True, low[: -(len(v) + 1)].strip()
         # Phonetic fuzzy check on each word (handles accent variations of 'Chinnu')
         words = re.findall(r"[a-zA-Z]+", low)
         for w in words:
             if len(w) >= 4 and difflib.SequenceMatcher(None, w, "chinnu").ratio() >= 0.64:
                 cleaned = re.sub(rf"\b{re.escape(w)}\b", "", low, count=1).strip(" ,.!?:;")
-                cleaned = re.sub(r"^(hey|hi|hello|ok)\b[\s,]*", "", cleaned).strip(" ,.!?:;")
+                cleaned = re.sub(r"^(hey|hi|hello|ok|okay)\b[\s,]*", "", cleaned).strip(" ,.!?:;")
                 return True, cleaned
         return False, text.strip()
 
@@ -234,27 +244,24 @@ class ChinnuWakeListener:
         self.last_speaker_verified = sv.verified
         if sv.enrolled and not sv.verified:
             return
-        audio_data = sr.AudioData(raw_pcm, samplerate, 2)
         lang_cfg = self.language_getter()
-        lang_arg = "en-IN" if lang_cfg == "auto" else lang_cfg
+        lang_arg = None if lang_cfg == "auto" else lang_cfg.split("-")[0]
         try:
-            # Request top-5 hypotheses for higher wake-word and command accuracy
-            res = self._recognizer.recognize_google(audio_data, language=lang_arg, show_all=True)
-            if isinstance(res, dict) and res.get("alternative"):
-                alts = [a.get("transcript", "").strip() for a in res["alternative"] if a.get("transcript")]
-                # Prefer any alternative containing the wake word; otherwise top-1
-                chosen = next(
-                    (a for a in alts if any(v in a.lower() for v in self.WAKE_VARIANTS)),
-                    alts[0] if alts else "",
-                )
-                if chosen:
-                    self.last_heard = chosen
-                    self._handle_utterance(chosen)
-            elif isinstance(res, str) and res.strip():
-                self.last_heard = res.strip()
-                self._handle_utterance(self.last_heard)
-        except sr.UnknownValueError:
-            pass
+            from faster_whisper import WhisperModel
+            if not hasattr(self, "_fw_model") or self._fw_model is None:
+                self._fw_model = WhisperModel("tiny", device="cpu", compute_type="int8")
+            audio_f32 = np.frombuffer(raw_pcm, dtype=np.int16).astype(np.float32) / 32768.0
+            segments, _info = self._fw_model.transcribe(
+                audio_f32,
+                language=lang_arg,
+                vad_filter=True,
+                beam_size=1,
+                condition_on_previous_text=False,
+            )
+            chosen = " ".join(s.text.strip() for s in segments).strip()
+            if chosen:
+                self.last_heard = chosen
+                self._handle_utterance(chosen)
         except Exception as exc:
             self.error = str(exc)
 
