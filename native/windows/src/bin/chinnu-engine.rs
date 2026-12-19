@@ -95,6 +95,18 @@ fn handle(req: EngineRequest) -> EngineResponse {
                 data: serde_json::to_value(st).ok(),
             }
         }
+        "run_wasapi_session" => {
+            let duration_ms = req.params["duration_ms"].as_u64().unwrap_or(5000);
+            let include_mic = req.params["include_mic"].as_bool().unwrap_or(true);
+            let raw_mode = req.params["raw_mode"].as_bool().unwrap_or(true);
+            let rep = audio::wasapi_loopback::run_wasapi_session(duration_ms, include_mic, raw_mode);
+            EngineResponse {
+                id: req.id,
+                ok: rep.ok,
+                message: rep.message.clone(),
+                data: serde_json::to_value(rep).ok(),
+            }
+        }
         "move_smooth" => {
             let x = req.params["x"].as_i64().unwrap_or(0) as i32;
             let y = req.params["y"].as_i64().unwrap_or(0) as i32;
