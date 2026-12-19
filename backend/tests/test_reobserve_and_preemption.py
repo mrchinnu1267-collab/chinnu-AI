@@ -114,3 +114,48 @@ def test_task_orchestrator_preempt_for_new_task(tmp_path: Path) -> None:
     # Any new frame stamped after preemption has based_on_frame_id > bump_ts_ns
     new_frame_id = time.monotonic_ns()
     assert new_frame_id >= info["bump_ts_ns"]
+
+
+def test_wait_until_stable_aborts_on_guardian_pending() -> None:
+    """Guardian card appearing during wait_until_stable aborts immediately instead of waiting 2s."""
+    t0 = time.perf_counter()
+    res = WindowsExecutor.wait_until_stable(
+        timeout_ms=2000,
+        poll_ms=20,
+        expected_window="__NEVER_MATCHES__",
+        abort_checker=lambda: "guardian_pending",
+    )
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert res["stable"] is False
+    assert res["reason"] == "guardian_pending"
+    assert res["polls"] == 1
+    assert elapsed_ms < 250.0
+
+
+def test_wait_until_stable_aborts_on_human_takeover() -> None:
+    """Mouse movement > 45px during wait_until_stable fires user_takeover immediately (< 500 ms)."""
+    with patch.object(WindowsExecutor, "get_cursor_pos", side_effect=[(200, 200), (200, 200)]):
+        t0 = time.perf_counter()
+        res = WindowsExecutor.wait_until_stable(
+            timeout_ms=2000,
+            poll_ms=20,
+            expected_window="__NEVER_MATCHES__",
+            takeover_baseline=(100, 100),
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert res["stable"] is False
+    assert res["reason"] == "user_takeover"
+    assert elapsed_ms < 500.0
+
+
+def test_press_key_expected_window_mismatch_aborts() -> None:
+    """press_key / hotkey with expected_window aborts before SendInput if foreground window differs."""
+    ex = WindowsExecutor()
+    cmd = StructuredCommand(action="hotkey", keys=["ctrl", "s"])
+    with patch.object(WindowsExecutor, "get_active_window_title", return_value="Settings"), \
+         patch.object(ex, "_exec_win32") as mock_exec:
+        outcome = ex.execute(cmd, mode="drive", expected_window="Notepad")
+    assert outcome.ok is False
+    assert "[ABORTED]" in outcome.message
+    mock_exec.assert_not_called()
+

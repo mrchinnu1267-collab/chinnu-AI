@@ -220,6 +220,18 @@ fn handle(req: EngineRequest) -> EngineResponse {
                 },
             }
         }
+        "uia_element_exists_scoped" => {
+            let rid = req.params["runtime_id"].as_str();
+            let name = req.params["name"].as_str();
+            let hwnd = req.params["hwnd"].as_i64().map(|v| v as isize);
+            let (exists, uia_ms) = accessibility::uia_element_exists_scoped(rid, name, hwnd);
+            EngineResponse {
+                id: req.id,
+                ok: true,
+                message: if exists { "exists".into() } else { "missing".into() },
+                data: Some(serde_json::json!({ "exists": exists, "uia_ms": uia_ms })),
+            }
+        }
         "store_secret" => {
             let p = req.params["provider"].as_str().unwrap_or("");
             let s = req.params["secret"].as_str().unwrap_or("");

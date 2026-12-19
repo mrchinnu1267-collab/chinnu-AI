@@ -1,13 +1,69 @@
 from __future__ import annotations
 
 import ctypes
+import json
+import os
 import subprocess
 import sys
+import threading
 import time
 import webbrowser
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional
 
 from ai_windows.planner.engine import StructuredCommand
+
+_ENGINE_EXE = (
+    Path(__file__).resolve().parents[3]
+    / "native"
+    / "windows"
+    / "target"
+    / "release"
+    / "chinnu-engine.exe"
+)
+_ENGINE_LOCK = threading.Lock()
+_ENGINE_PROC: Optional[subprocess.Popen[str]] = None
+_ENGINE_TOKEN = "executor-uia-tok"
+
+
+def _call_uia_engine(op: str, params: dict[str, Any]) -> Optional[dict[str, Any]]:
+    global _ENGINE_PROC
+    if sys.platform != "win32" or not _ENGINE_EXE.exists():
+        return None
+    with _ENGINE_LOCK:
+        if _ENGINE_PROC is None or _ENGINE_PROC.poll() is not None:
+            env = os.environ.copy()
+            env["CHINNU_IPC_TOKEN"] = _ENGINE_TOKEN
+            try:
+                _ENGINE_PROC = subprocess.Popen(
+                    [str(_ENGINE_EXE)],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    env=env,
+                )
+            except Exception:
+                _ENGINE_PROC = None
+                return None
+        try:
+            assert _ENGINE_PROC.stdin is not None and _ENGINE_PROC.stdout is not None
+            msg = {"id": op, "token": _ENGINE_TOKEN, "op": op, "params": params}
+            _ENGINE_PROC.stdin.write(json.dumps(msg) + "\n")
+            _ENGINE_PROC.stdin.flush()
+            line = _ENGINE_PROC.stdout.readline()
+            if not line:
+                _ENGINE_PROC = None
+                return None
+            return json.loads(line)
+        except Exception:
+            try:
+                _ENGINE_PROC.terminate()
+            except Exception:
+                pass
+            _ENGINE_PROC = None
+            return None
 
 
 @dataclass
@@ -109,18 +165,33 @@ class WindowsExecutor:
     def element_exists_scoped(
         runtime_id: Optional[str] = None,
         name: Optional[str] = None,
+        hwnd: Optional[int] = None,
     ) -> bool:
-        """Scoped UIA check inside the active foreground window (never walks full Desktop tree)."""
+        """Scoped UIA check inside the target/foreground window via Rust chinnu-engine (~15 ms)."""
         if sys.platform != "win32":
             return True
         if not runtime_id and not name:
             return True
+        target_hwnd = hwnd
+        if target_hwnd is None:
+            try:
+                user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+                target_hwnd = int(user32.GetForegroundWindow() or 0)
+            except Exception:
+                target_hwnd = 0
+        if not target_hwnd:
+            return False
+
+        # Fast path: in-process Rust IUIAutomation via persistent chinnu-engine IPC
+        resp = _call_uia_engine(
+            "uia_element_exists_scoped",
+            {"runtime_id": runtime_id, "name": name, "hwnd": target_hwnd},
+        )
+        if resp is not None and resp.get("ok") and isinstance(resp.get("data"), dict):
+            return bool(resp["data"].get("exists"))
+
+        # Fallback: PowerShell UIA scoped to target_hwnd (only when engine binary unavailable)
         try:
-            user32 = ctypes.windll.user32  # type: ignore[attr-defined]
-            hwnd = int(user32.GetForegroundWindow() or 0)
-            if hwnd == 0:
-                return False
-            import subprocess
             cond_parts = []
             if name:
                 safe_name = name.replace("'", "''")
@@ -131,7 +202,7 @@ class WindowsExecutor:
             expr = " -and ".join(cond_parts)
             ps = (
                 "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes; "
-                f"$w = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]{hwnd}); "
+                f"$w = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]{target_hwnd}); "
                 "if (-not $w) { 'MISSING'; exit 0 }; "
                 "$all = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition); "
                 f"foreach ($el in $all) {{ if ({expr}) {{ 'EXISTS'; exit 0 }} }}; "
@@ -154,11 +225,13 @@ class WindowsExecutor:
         expected_element_runtime_id: Optional[str] = None,
         expected_element_name: Optional[str] = None,
         expected_predicate: Optional[Any] = None,
+        abort_checker: Optional[Any] = None,
+        takeover_baseline: Optional[tuple[int, int]] = None,
     ) -> dict[str, Any]:
         """Implementation B: Wait until expected state is reached (window/element/predicate), or fail on timeout.
 
-        If no explicit expected condition is supplied, falls back to 2 consecutive unchanged
-        (active_window, cursor_pos) polls.
+        Checks `abort_checker()` (e.g., Guardian pending / emergency stop) and `takeover_baseline`
+        (mouse moved > 45px) on every poll so polling aborts immediately rather than waiting 2s.
         """
         t0 = time.perf_counter()
         deadline = t0 + (timeout_ms / 1000.0)
@@ -173,6 +246,26 @@ class WindowsExecutor:
         last_win = ""
         while time.perf_counter() < deadline:
             polls += 1
+            if abort_checker is not None:
+                abort_reason = abort_checker()
+                if abort_reason:
+                    return {
+                        "stable": False,
+                        "reason": str(abort_reason),
+                        "polls": polls,
+                        "window": last_win,
+                        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    }
+            if takeover_baseline is not None:
+                cx, cy = WindowsExecutor.get_cursor_pos()
+                if abs(cx - takeover_baseline[0]) > 45 or abs(cy - takeover_baseline[1]) > 45:
+                    return {
+                        "stable": False,
+                        "reason": "user_takeover",
+                        "polls": polls,
+                        "window": last_win,
+                        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    }
             last_win = WindowsExecutor.get_active_window_title()
             if has_expectation:
                 ok_win = (expected_window is None) or (expected_window.lower() in last_win.lower())
@@ -217,6 +310,7 @@ class WindowsExecutor:
         mode: str,
         expected_element_runtime_id: Optional[str] = None,
         expected_element_name: Optional[str] = None,
+        expected_window: Optional[str] = None,
         element_checker: Optional[Any] = None,
     ) -> ExecutionOutcome:
         t0 = time.perf_counter()
@@ -247,7 +341,18 @@ class WindowsExecutor:
         if sys.platform != "win32":
             return ExecutionOutcome(False, "WindowsExecutor requires win32", (time.perf_counter() - t0) * 1000.0)
 
-        # Safety guard: abort step before SendInput if target UIA element disappeared between plan and execute
+        # Fast window guard (~1 ms): verify expected_window matches foreground before key/hotkey/click dispatch
+        if expected_window and cmd.action in {"press_key", "hotkey", "type_text", "click", "double_click", "right_click"}:
+            fg_title = self.get_active_window_title()
+            if expected_window.lower() not in fg_title.lower():
+                return ExecutionOutcome(
+                    ok=False,
+                    message=f"[ABORTED] Foreground window '{fg_title}' does not match expected '{expected_window}'",
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    verified=False,
+                )
+
+        # Safety guard (Case A: only actions specifying expected_element_* pay the ~15 ms Rust UIA check)
         if expected_element_runtime_id or expected_element_name:
             exists = (
                 bool(element_checker(expected_element_runtime_id, expected_element_name))

@@ -172,3 +172,118 @@ pub fn uia_set_value_by_name(target_name: &str, value: &str) -> NativeResult {
         NativeResult::failure("Not on Windows")
     }
 }
+
+#[cfg(windows)]
+unsafe fn runtime_id_to_string(el: &IUIAutomationElement) -> Option<String> {
+    use windows::Win32::System::Ole::{
+        SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound,
+    };
+    let psa = el.GetRuntimeId().ok()?;
+    if psa.is_null() {
+        return None;
+    }
+    let lbound = SafeArrayGetLBound(psa, 1).unwrap_or(0);
+    let ubound = SafeArrayGetUBound(psa, 1).unwrap_or(-1);
+    let mut parts = Vec::new();
+    for i in lbound..=ubound {
+        let mut val: i32 = 0;
+        if SafeArrayGetElement(psa, &i, &mut val as *mut i32 as *mut core::ffi::c_void).is_ok() {
+            parts.push(val.to_string());
+        }
+    }
+    let _ = SafeArrayDestroy(psa);
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("."))
+    }
+}
+
+/// Fast in-process scoped UIA existence check inside `hwnd` (or `GetForegroundWindow()` if None).
+/// Returns `(exists, uia_ms)`. Never walks the full Desktop root tree.
+pub fn uia_element_exists_scoped(
+    runtime_id: Option<&str>,
+    name: Option<&str>,
+    hwnd: Option<isize>,
+) -> (bool, f64) {
+    let t0 = std::time::Instant::now();
+    #[cfg(windows)]
+    {
+        use windows::core::VARIANT;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::Accessibility::UIA_NamePropertyId;
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+        if runtime_id.is_none() && name.is_none() {
+            return (true, t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let target_hwnd = match hwnd {
+                Some(h) if h != 0 => HWND(h as *mut core::ffi::c_void),
+                _ => GetForegroundWindow(),
+            };
+            if target_hwnd.0.is_null() {
+                return (false, t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            let Ok(uia) = CoCreateInstance::<_, IUIAutomation>(
+                &CUIAutomation,
+                None,
+                CLSCTX_INPROC_SERVER,
+            ) else {
+                return (false, t0.elapsed().as_secs_f64() * 1000.0);
+            };
+            let Ok(root) = uia.ElementFromHandle(target_hwnd) else {
+                return (false, t0.elapsed().as_secs_f64() * 1000.0);
+            };
+
+            // Fast path: match by Name property condition first when name is supplied
+            if let Some(target_name) = name {
+                let var = VARIANT::from(windows::core::BSTR::from(target_name));
+                if let Ok(cond) = uia.CreatePropertyCondition(UIA_NamePropertyId, &var) {
+                    if let Some(target_rid) = runtime_id {
+                        if let Ok(arr) = root.FindAll(TreeScope_Descendants, &cond) {
+                            let len = arr.Length().unwrap_or(0);
+                            for i in 0..len {
+                                if let Ok(el) = arr.GetElement(i) {
+                                    if runtime_id_to_string(&el).as_deref() == Some(target_rid) {
+                                        return (true, t0.elapsed().as_secs_f64() * 1000.0);
+                                    }
+                                }
+                            }
+                        }
+                        return (false, t0.elapsed().as_secs_f64() * 1000.0);
+                    } else if let Ok(el) = root.FindFirst(TreeScope_Descendants, &cond) {
+                        let _ = el;
+                        return (true, t0.elapsed().as_secs_f64() * 1000.0);
+                    } else {
+                        return (false, t0.elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
+            }
+
+            // RuntimeId-only scan scoped to target_hwnd descendants
+            if let Some(target_rid) = runtime_id {
+                if let Ok(cond) = uia.CreateTrueCondition() {
+                    if let Ok(arr) = root.FindAll(TreeScope_Descendants, &cond) {
+                        let len = arr.Length().unwrap_or(0);
+                        for i in 0..len {
+                            if let Ok(el) = arr.GetElement(i) {
+                                if runtime_id_to_string(&el).as_deref() == Some(target_rid) {
+                                    return (true, t0.elapsed().as_secs_f64() * 1000.0);
+                                }
+                            }
+                        }
+                    }
+                }
+                return (false, t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            (false, t0.elapsed().as_secs_f64() * 1000.0)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (runtime_id, name, hwnd);
+        (true, t0.elapsed().as_secs_f64() * 1000.0)
+    }
+}
