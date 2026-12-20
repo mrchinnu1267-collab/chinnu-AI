@@ -452,7 +452,6 @@ class ChinnuWakeListener:
             return
 
         # Direct short desktop commands also work without repeating wake word when Always-ON is active
-        cleaned_cmd = self._extract_direct_command(text)
         cleaned_cmd, reject_reason = self._classify_direct_command(text)
         if cleaned_cmd:
             self._dispatch_once(cleaned_cmd, lang)
@@ -462,11 +461,12 @@ class ChinnuWakeListener:
     @staticmethod
     def _extract_direct_command(text: str) -> Optional[str]:
         """Filter negations, hypotheticals, past-tense, and incomplete fragments; keep latest self-correction."""
+        return ChinnuWakeListener._classify_direct_command(text)[0]
+
+    @staticmethod
     def _classify_direct_command(text: str) -> tuple[Optional[str], str]:
         """Classify direct command with structured rejection reason; handles latest self-correction."""
         raw = text.strip()
-        if not raw or raw.endswith("?"):
-            return None
         if not raw:
             return None, "empty"
         if raw.endswith("?"):
@@ -475,12 +475,6 @@ class ChinnuWakeListener:
         low = re.sub(r"\s+", " ", low).strip()
 
         # Reject negations, hypotheticals, and past-tense statements
-        non_cmd_markers = (
-            "don't ", "do not ", "dont ", "never ", "should i ", "i want to ",
-            "later", "yesterday", "maybe ", "if i ", "would i ",
-        )
-        if any(m in low for m in non_cmd_markers):
-            return None
         if any(m in low for m in ("don't ", "do not ", "dont ", "never ")):
             return None, "negation"
         if any(m in low for m in ("should i ", "i want to ", "i might ", "might ", "later", "yesterday", "maybe ", "if i ", "would i ")):
@@ -492,8 +486,6 @@ class ChinnuWakeListener:
                 low = low.split(sep)[-1].strip()
 
         words = low.split()
-        if len(words) < 2 or len(words) > 8:
-            return None
         if len(words) < 2:
             return None, "incomplete_fragment"
         if len(words) > 8:
@@ -505,10 +497,27 @@ class ChinnuWakeListener:
             "show ", "hide ", "label ",
         )
         if any(low.startswith(v) for v in direct_verbs):
-            return low
-        return None
             return low, ""
         return None, "mid_sentence_command"
+
+    @staticmethod
+    def classify_interruption(text: str) -> tuple[bool, Optional[str]]:
+        """Detect explicit interruption/stop/cancel commands and optional replacement instruction."""
+        raw = text.strip()
+        if not raw:
+            return False, None
+        low = re.sub(r"[^\w\s']", " ", raw.lower())
+        low = re.sub(r"\s+", " ", low).strip()
+        m = re.match(
+            r"^(?:hey\s+chinnu\s+|chinnu\s+)?(?:stop|cancel|abort|halt|never\s*mind)"
+            r"(?:\s+(?:that|it|this|now|everything|all|the\s+current\s+task|current\s+task))*"
+            r"(?:\s+(?:and|instead|then))*\s*(.*)$",
+            low,
+        )
+        if not m:
+            return False, None
+        replacement = m.group(1).strip()
+        return True, (replacement if replacement else None)
 
     def stop(self) -> None:
         self._running = False
