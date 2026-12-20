@@ -434,6 +434,16 @@ class ChinnuWakeListener:
         if now <= self.awaiting_command_until:
             self.awaiting_command_until = 0.0
             self._dispatch_once(text, lang)
+            return
+
+        # Direct short desktop commands also work without repeating wake word when Always-ON is active
+        low_clean = re.sub(r"[^\w\s]", "", text.lower()).strip()
+        direct_verbs = (
+            "open ", "close ", "search ", "play ", "launch ", "start ",
+            "scroll ", "click ", "type ", "what is ", "explain ",
+        )
+        if any(low_clean.startswith(v) for v in direct_verbs) and len(low_clean.split()) <= 8:
+            self._dispatch_once(low_clean, lang)
 
     def stop(self) -> None:
         self._running = False
