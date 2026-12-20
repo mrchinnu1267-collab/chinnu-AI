@@ -487,6 +487,14 @@ class TaskOrchestrator:
 
         res = self.db.get_task(task_id) or {}
         res["verification"] = last_verification
+        res["trace"] = {
+            "task_id": task_id,
+            "source": source,
+            "instruction": accepted.text,
+            "verification_status": last_verification.get("verification_status", "unverified"),
+            "final_status": res.get("status"),
+            "total_ms": round(self.metrics.total_ms, 2),
+        }
         return res
 
     def resolve_confirmation(self, step_id: str, approved: bool) -> dict[str, Any]:
