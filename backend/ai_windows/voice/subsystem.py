@@ -152,6 +152,8 @@ class ChinnuWakeListener:
         self._audio_q: queue.Queue[bytes] = queue.Queue(maxsize=200)
         self._recognizer = sr.Recognizer()
         self.last_heard: str = ""
+        self.last_reject_reason: str = ""
+        self.last_source: str = "voice"
         self.last_speaker_confidence: float = 1.0
         self.last_speaker_verified: bool = True
         self.noise_floor: float = 0.005
@@ -323,9 +325,12 @@ class ChinnuWakeListener:
         norm = cmd.strip().lower()
         now = time.time()
         if norm == self._last_cmd_text and (now - self._last_cmd_ts) < 3.5:
+            self.last_reject_reason = "duplicate_command"
             return
         self._last_cmd_text = norm
         self._last_cmd_ts = now
+        self.last_reject_reason = ""
+        self.last_source = "voice"
         self.on_command(cmd, lang)
 
     _YES_WORDS = frozenset({
@@ -437,26 +442,27 @@ class ChinnuWakeListener:
             return
 
         # Direct short desktop commands also work without repeating wake word when Always-ON is active
-        cleaned_cmd = self._extract_direct_command(text)
+        cleaned_cmd, reject_reason = self._classify_direct_command(text)
         if cleaned_cmd:
             self._dispatch_once(cleaned_cmd, lang)
+        elif reject_reason:
+            self.last_reject_reason = reject_reason
 
     @staticmethod
-    def _extract_direct_command(text: str) -> Optional[str]:
-        """Filter negations, hypotheticals, past-tense, and incomplete fragments; keep latest self-correction."""
+    def _classify_direct_command(text: str) -> tuple[Optional[str], str]:
+        """Classify direct command with structured rejection reason; handles latest self-correction."""
         raw = text.strip()
-        if not raw or raw.endswith("?"):
-            return None
+        if not raw:
+            return None, "empty"
+        if raw.endswith("?"):
+            return None, "question"
         low = re.sub(r"[^\w\s']", " ", raw.lower())
         low = re.sub(r"\s+", " ", low).strip()
 
-        # Reject negations, hypotheticals, and past-tense statements
-        non_cmd_markers = (
-            "don't ", "do not ", "dont ", "never ", "should i ", "i want to ",
-            "later", "yesterday", "maybe ", "if i ", "would i ",
-        )
-        if any(m in low for m in non_cmd_markers):
-            return None
+        if any(m in low for m in ("don't ", "do not ", "dont ", "never ")):
+            return None, "negation"
+        if any(m in low for m in ("should i ", "i want to ", "i might ", "might ", "later", "yesterday", "maybe ", "if i ", "would i ")):
+            return None, "hypothetical"
 
         # Handle mid-utterance self-corrections ("open calculator, actually open notepad")
         for sep in (" actually ", " instead ", " sorry "):
@@ -464,16 +470,18 @@ class ChinnuWakeListener:
                 low = low.split(sep)[-1].strip()
 
         words = low.split()
-        if len(words) < 2 or len(words) > 8:
-            return None
+        if len(words) < 2:
+            return None, "incomplete_fragment"
+        if len(words) > 8:
+            return None, "mid_sentence_command"
 
         direct_verbs = (
             "open ", "close ", "search ", "play ", "launch ", "start ",
             "scroll ", "click ", "type ", "what is ", "explain ",
         )
         if any(low.startswith(v) for v in direct_verbs):
-            return low
-        return None
+            return low, ""
+        return None, "mid_sentence_command"
 
     def stop(self) -> None:
         self._running = False
@@ -635,6 +643,8 @@ class VoiceSubsystem:
             "state": self.state,
             "audio_level": self.audio_level,
             "last_heard": self.wake_listener.last_heard if self.wake_listener else "",
+            "last_reject_reason": self.wake_listener.last_reject_reason if self.wake_listener else "",
+            "last_source": self.wake_listener.last_source if self.wake_listener else "voice",
             "last_response": self.last_response,
             "speaker_enrolled": self.speaker_verifier.is_enrolled,
             "speaker_confidence": self.wake_listener.last_speaker_confidence if self.wake_listener else 1.0,

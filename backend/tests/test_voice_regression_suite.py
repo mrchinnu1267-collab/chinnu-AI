@@ -27,16 +27,21 @@ def test_chatgpt_voice_regression_suite() -> None:
     wl._handle_utterance("Chinnu, open YouTube")
     assert ev == [("cmd", "open youtube", "en")]
 
-    # 3. Negated command -> no execution
+    # 3. Negated command -> no execution + structured reason
     ev.clear()
     wl = _make_wl(ev)
     wl._handle_utterance("Don't open YouTube")
     assert ev == []
+    assert wl.last_reject_reason == "negation"
 
-    # 4. Hypothetical / future / question -> no execution
+    # 4. Hypothetical / future / question -> no execution + structured reason
     ev.clear()
-    for phrase in ("I want to open YouTube later", "Should I open YouTube?", "I opened YouTube yesterday"):
-        wl._handle_utterance(phrase)
+    wl._handle_utterance("I might open YouTube later")
+    assert wl.last_reject_reason == "hypothetical"
+    wl._handle_utterance("Should I open YouTube?")
+    assert wl.last_reject_reason == "question"
+    wl._handle_utterance("I opened YouTube yesterday")
+    assert wl.last_reject_reason == "hypothetical"
     assert ev == []
 
     # 5. Incomplete fragment -> no execution
