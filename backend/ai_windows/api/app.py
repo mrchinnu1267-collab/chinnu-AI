@@ -311,9 +311,35 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
         t = db.get_task(task_id)
         if not t:
             raise HTTPException(status_code=404, detail="Task not found")
+        prog = orchestrator.task_progress.get(task_id)
+        if prog is None:
+            steps = t.get("steps") or []
+            done = [f"{s.get('action')}: {s.get('target') or ''}".strip(": ") for s in steps if s.get("status") == "completed"]
+            total = max(1, len(steps))
+            pct = 100 if t["status"] == "completed" else min(99, int((len(done) * 100) / total)) if done else 0
+            prog = {
+                "current_step": len(steps),
+                "total_steps": total,
+                "progress_percent": pct,
+                "current_action": t.get("result_summary") or t["status"],
+                "completed_steps": done,
+                "verification_status": "verified" if t["status"] == "completed" else "unverified",
+                "last_updated": t.get("finished_at") or t.get("started_at") or t.get("created_at"),
+            }
+        # Never show 100% for interrupted or cancelled tasks
+        pct_val = prog["progress_percent"]
+        if t["status"] in ("interrupted", "cancelled") and pct_val >= 100:
+            pct_val = 99
         return {
             "task_id": t["id"],
             "status": t["status"],
+            "current_step": prog["current_step"],
+            "total_steps": prog["total_steps"],
+            "progress_percent": pct_val,
+            "current_action": prog["current_action"],
+            "completed_steps": prog["completed_steps"],
+            "verification_status": prog["verification_status"],
+            "last_updated": prog["last_updated"],
             "result_summary": t.get("result_summary"),
             "error": t.get("error"),
             "finished_at": t.get("finished_at"),

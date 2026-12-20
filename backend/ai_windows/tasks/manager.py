@@ -65,6 +65,7 @@ class TaskOrchestrator:
         self._task_state_lock = threading.Lock()
         self._desktop_exec_lock = asyncio.Lock()
         self._replacement_generation: int = 0
+        self.task_progress: dict[str, dict[str, Any]] = {}
         self.instruction_version: int = 0
         self.bump_ts_ns: int = 0
         self.cancelled_versions: set[int] = set()
@@ -286,6 +287,17 @@ class TaskOrchestrator:
 
         # 3. ACT + VERIFY + USER TAKEOVER CHECK
         step_results: list[str] = []
+        completed_steps_list: list[str] = []
+        total_steps = max(1, len(plan.commands))
+        self.task_progress[task_id] = {
+            "current_step": 0,
+            "total_steps": total_steps,
+            "progress_percent": 0,
+            "current_action": "Starting",
+            "completed_steps": [],
+            "verification_status": "unverified",
+            "last_updated": time.time(),
+        }
         awaiting_confirm = False
         last_agent_cursor: Optional[tuple[int, int]] = None
         last_verification: dict[str, str] = {"verification_status": "unverified", "verification_method": "none", "message": ""}
@@ -389,6 +401,20 @@ class TaskOrchestrator:
                 outcome.latency_ms,
             )
             step_results.append(outcome.message + verified_note)
+            if outcome.ok:
+                completed_steps_list.append(f"{cmd.action}: {cmd.target or ''}".strip(": "))
+            done_n = len(completed_steps_list)
+            pct = int((done_n * 100) / total_steps)
+            self.task_progress[task_id] = {
+                "current_step": idx + 1,
+                "total_steps": total_steps,
+                "progress_percent": pct,
+                "current_action": cmd.reason or f"{cmd.action} {cmd.target or ''}".strip(),
+                "completed_steps": list(completed_steps_list),
+                "verification_status": ver_res["verification_status"],
+                "last_updated": time.time(),
+            }
+            self.db.log_event("task.progress", f"Step {idx + 1}/{total_steps} ({pct}%)", task_id=task_id, details=self.task_progress[task_id])
 
         self.metrics.total_ms = (time.perf_counter() - t_start) * 1000.0
         self.metrics.record()
