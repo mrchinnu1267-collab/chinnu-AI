@@ -65,6 +65,7 @@ class TaskOrchestrator:
         self._task_state_lock = threading.Lock()
         self._desktop_exec_lock = asyncio.Lock()
         self._replacement_generation: int = 0
+        self._resuming_tasks: set[str] = set()
         self.task_progress: dict[str, dict[str, Any]] = {}
         self.instruction_version: int = 0
         self.bump_ts_ns: int = 0
@@ -158,6 +159,52 @@ class TaskOrchestrator:
             if generation != self._replacement_generation:
                 return {"ok": False, "status": "superseded", "result_summary": "Superseded while waiting for desktop lock"}
             return await self.run_instruction(replacement, mode=mode, source=source)
+
+    async def resume_task(
+        self,
+        task_id: str,
+        approved: bool,
+        preview_token: Optional[str] = None,
+        mode: str = "dry-run",
+    ) -> dict[str, Any]:
+        """User-controlled resume: requires explicit approval, eligible interrupted state, and matching desktop state."""
+        if not approved:
+            return {"ok": False, "task_id": task_id, "status": "approval_required"}
+        with self._task_state_lock:
+            if task_id in self._resuming_tasks:
+                return {"ok": False, "task_id": task_id, "status": "duplicate_resume_rejected"}
+            cur_win = self.executor.get_active_window_title()
+            preview = self.db.build_resume_preview(task_id, desktop_window=cur_win)
+            if not preview.get("resume_available"):
+                return preview
+            if preview_token is not None and preview_token != preview.get("preview_token"):
+                return {
+                    "ok": False,
+                    "task_id": task_id,
+                    "status": "reinspection_required",
+                    "reason": "Desktop state changed after preview",
+                }
+            self._resuming_tasks.add(task_id)
+
+        try:
+            import uuid
+            resume_session_id = f"resume_{uuid.uuid4().hex[:10]}"
+            orig = self.db.get_task(task_id) or {}
+            self.db.update_task(task_id, status="resumed", result_summary=f"Resumed in {resume_session_id}")
+            self.db.log_event(
+                "task.resumed",
+                f"Approved resume in {resume_session_id}",
+                task_id=task_id,
+                details={"resume_session_id": resume_session_id, "verified_steps": preview["verified_steps"]},
+            )
+            async with self._desktop_exec_lock:
+                res = await self.run_instruction(str(orig.get("instruction") or ""), mode=mode, source="text")
+                res["resume_session_id"] = resume_session_id
+                res["original_task_id"] = task_id
+                res["verified_steps"] = preview["verified_steps"]
+                return res
+        finally:
+            self._resuming_tasks.discard(task_id)
 
     def cancel_active_tasks(self, reason: str = "Superseded by new instruction") -> None:
         had_active = bool(self._cancel_tokens)

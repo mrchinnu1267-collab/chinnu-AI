@@ -389,6 +389,42 @@ class Database:
         self.update_task(task_id, status="discarded", result_summary="Discarded by user", finished_at=time.time())
         return {"ok": True, "task_id": task_id, "status": "discarded"}
 
+    def build_resume_preview(self, task_id: str, desktop_window: str = "") -> dict[str, Any]:
+        """Inspect persisted task & step history to produce an approval-gated resume preview."""
+        t = self.get_task(task_id)
+        if not t:
+            return {"ok": False, "resume_available": False, "status": "not_found"}
+        if t["status"] != "interrupted":
+            return {
+                "ok": False,
+                "task_id": task_id,
+                "status": t["status"],
+                "resume_available": False,
+                "reason": f"Task status '{t['status']}' is not eligible for resume",
+            }
+        steps = t.get("steps") or []
+        verified_steps = [
+            f"{s.get('action')}: {s.get('target') or ''}".strip(": ")
+            for s in steps
+            if s.get("status") == "completed"
+        ]
+        remaining_steps = [
+            f"{s.get('action')}: {s.get('target') or ''}".strip(": ")
+            for s in steps
+            if s.get("status") != "completed"
+        ] or [f"Continue remaining work for: {t['instruction']}"]
+        preview_token = f"{task_id}:{desktop_window}:{len(verified_steps)}"
+        return {
+            "ok": True,
+            "task_id": task_id,
+            "status": t["status"],
+            "resume_available": True,
+            "verified_steps": verified_steps,
+            "remaining_steps": remaining_steps,
+            "requires_approval": True,
+            "preview_token": preview_token,
+        }
+
     def add_task_step(
         self,
         task_id: str,

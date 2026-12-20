@@ -60,6 +60,12 @@ class ConfirmReplyReq(BaseModel):
     approved: bool
 
 
+class ResumeReq(BaseModel):
+    approved: bool = False
+    preview_token: Optional[str] = None
+    mode: str = "dry-run"
+
+
 class SettingReq(BaseModel):
     key: str
     value: str
@@ -295,6 +301,25 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
     @app.post("/api/tasks/{task_id}/discard")
     def discard_task(task_id: str) -> dict[str, Any]:
         res = db.discard_task(task_id)
+        if res.get("status") == "not_found":
+            raise HTTPException(status_code=404, detail="Task not found")
+        return res
+
+    @app.get("/api/tasks/{task_id}/resume-preview")
+    def resume_preview(task_id: str) -> dict[str, Any]:
+        res = db.build_resume_preview(task_id, desktop_window=executor.get_active_window_title())
+        if res.get("status") == "not_found":
+            raise HTTPException(status_code=404, detail="Task not found")
+        return res
+
+    @app.post("/api/tasks/{task_id}/resume")
+    async def resume_task(task_id: str, req: ResumeReq) -> dict[str, Any]:
+        res = await orchestrator.resume_task(
+            task_id,
+            approved=req.approved,
+            preview_token=req.preview_token,
+            mode=req.mode,
+        )
         if res.get("status") == "not_found":
             raise HTTPException(status_code=404, detail="Task not found")
         return res
