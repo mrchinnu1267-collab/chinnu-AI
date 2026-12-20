@@ -108,6 +108,8 @@ class PlannerEngine:
     def __init__(self) -> None:
         self.active_context: str = ""
         self.discovery = AppDiscoveryManager()
+        self.numbered_targets: dict[int, dict[str, Any]] = {}
+        self.numbers_expires_at: float = 0.0
 
     def discover_desktop_apps(self) -> dict[str, str]:
         return self.discovery.scan()
@@ -195,8 +197,86 @@ class PlannerEngine:
         return cleaned.strip()
 
     def try_instant(self, instruction: str, mode: str = "dry-run") -> Optional[PlanResult]:
+        import time as _time
         text = self._normalize_multilingual(instruction)
         low = text.lower()
+
+        # Opensky-style local offline commands (work without any AI provider/API key)
+        if low.startswith("label "):
+            lbl = text[6:].strip()
+            return PlanResult(
+                summary=f"Label: {lbl}",
+                commands=[
+                    StructuredCommand(action="guide_point", target=lbl, x=640, y=360, reason=lbl),
+                    StructuredCommand(action="say", text=lbl),
+                ],
+                used_instant=True,
+            )
+
+        folder_map = {
+            "open downloads": str(Path.home() / "Downloads"),
+            "open documents": str(Path.home() / "Documents"),
+            "open desktop": str(Path.home() / "Desktop"),
+        }
+        if low in folder_map:
+            folder_path = folder_map[low]
+            return PlanResult(
+                summary=f"Open folder {folder_path}",
+                commands=[StructuredCommand(action="launch_app", target=folder_path, reason=f"Open {folder_path}")],
+                used_instant=True,
+            )
+
+        if low in {"show numbers", "show the numbers"}:
+            from ai_windows.automation.executor import _call_uia_engine
+            resp = _call_uia_engine("inspect_uia", {"max_elements": 48})
+            els = (resp or {}).get("data") or []
+            self.numbered_targets = {i + 1: el for i, el in enumerate(els[:48])}
+            self.numbers_expires_at = _time.time() + 20.0
+            cmds = [
+                StructuredCommand(
+                    action="guide_point",
+                    element_id=idx,
+                    x=float(el.get("x", 0)),
+                    y=float(el.get("y", 0)),
+                    target=f"[{idx}] {el.get('name', '')}",
+                    reason=f"Control {idx}: {el.get('name', '')}",
+                )
+                for idx, el in list(self.numbered_targets.items())[:12]
+            ]
+            if not cmds:
+                cmds = [StructuredCommand(action="say", text="No numbered controls found in the active window.")]
+            return PlanResult(summary=f"Showed {len(self.numbered_targets)} numbered controls", commands=cmds, used_instant=True)
+
+        if low in {"hide numbers", "hide the numbers"}:
+            self.numbered_targets.clear()
+            self.numbers_expires_at = 0.0
+            return PlanResult(summary="Hid numbered controls", commands=[StructuredCommand(action="say", text="Numbers hidden.")], used_instant=True)
+
+        m_num = re.match(r"^click\s+(?:number\s+)?([a-zA-Z0-9]+)$", low)
+        if m_num:
+            num_words = {
+                "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+                "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
+            }
+            tok = m_num.group(1)
+            idx = int(tok) if tok.isdigit() else num_words.get(tok, 0)
+            if idx and _time.time() <= self.numbers_expires_at and idx in self.numbered_targets:
+                el = self.numbered_targets[idx]
+                return PlanResult(
+                    summary=f"Click #{idx} ({el.get('name', '')})",
+                    commands=[
+                        StructuredCommand(
+                            action="click",
+                            element_id=idx,
+                            x=float(el["x"]),
+                            y=float(el["y"]),
+                            coord_space="pixels",
+                            target=str(el.get("name") or f"control_{idx}"),
+                            reason=f"Click numbered control #{idx}",
+                        )
+                    ],
+                    used_instant=True,
+                )
 
         if mode == "guide":
             if low.startswith("where is ") or low.startswith("point to ") or low.startswith("highlight "):

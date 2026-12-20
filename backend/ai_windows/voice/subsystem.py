@@ -513,6 +513,7 @@ class ChinnuWakeListener:
         direct_verbs = (
             "open ", "close ", "search ", "play ", "launch ", "start ",
             "scroll ", "click ", "type ", "what is ", "explain ",
+            "show ", "hide ", "label ",
         )
         if any(low.startswith(v) for v in direct_verbs):
             return low, ""
