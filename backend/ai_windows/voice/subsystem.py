@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import deque
 import difflib
 import ipaddress
+import math
 import queue
 import re
 import subprocess
@@ -175,23 +176,31 @@ class ChinnuWakeListener:
         return True
 
     def _capture_and_recognize_loop(self) -> None:
-        samplerate = 16000
-        blocksize = 1600  # 100ms chunks
+        target_sr = 16000
+        try:
+            dev_info = sd.query_devices(kind="input")
+            native_sr = int(dev_info.get("default_samplerate") or 16000)
+            native_ch = max(1, min(2, int(dev_info.get("max_input_channels") or 1)))
+        except Exception:
+            native_sr, native_ch = 16000, 1
+
+        blocksize = max(160, int(native_sr * 0.1))  # 100ms native chunks
+        g = math.gcd(target_sr, native_sr)
+        up, down = target_sr // g, native_sr // g
 
         def _callback(indata: np.ndarray, frames: int, time_info: object, status: object) -> None:
             if not self._running:
                 return
-            pcm = indata.copy().tobytes()
             try:
-                self._audio_q.put_nowait(pcm)
+                self._audio_q.put_nowait(indata.copy())
             except queue.Full:
                 pass
 
         while self._running:
             try:
                 with sd.InputStream(
-                    samplerate=samplerate,
-                    channels=1,
+                    samplerate=native_sr,
+                    channels=native_ch,
                     dtype="int16",
                     blocksize=blocksize,
                     callback=_callback,
@@ -204,14 +213,24 @@ class ChinnuWakeListener:
 
                     while self._running:
                         try:
-                            chunk = self._audio_q.get(timeout=0.25)
+                            raw_arr = self._audio_q.get(timeout=0.25)
                         except queue.Empty:
                             continue
 
-                        samples = np.frombuffer(chunk, dtype=np.int16).astype(np.float32) / 32768.0
+                        # Downmix to mono & explicitly resample native_sr -> 16000 Hz
+                        mono_f32 = raw_arr.astype(np.float32).mean(axis=1) if raw_arr.ndim > 1 else raw_arr.astype(np.float32)
+                        if native_sr != target_sr:
+                            from scipy.signal import resample_poly
+                            samples = resample_poly(mono_f32, up, down).astype(np.float32) / 32768.0
+                        else:
+                            samples = mono_f32 / 32768.0
+                        samples = np.clip(samples, -1.0, 1.0)
+                        chunk = (samples * 32767.0).astype(np.int16).tobytes()
+
                         # Echo avoidance: ignore mic while Chinnu is speaking
                         if self.is_speaking_getter():
                             speech_buf.clear()
+                            pre_roll.clear()
                             in_speech = False
                             self.on_level(0.0)
                             continue
@@ -233,7 +252,7 @@ class ChinnuWakeListener:
                             silence_chunks = 0
                             speech_buf.append(chunk)
                             if len(speech_buf) > 150:  # cap ~15s utterance
-                                self._process_segment(b"".join(speech_buf), samplerate)
+                                self._process_segment(b"".join(speech_buf), target_sr)
                                 speech_buf.clear()
                                 in_speech = False
                         elif in_speech:
@@ -241,7 +260,7 @@ class ChinnuWakeListener:
                             silence_chunks += 1
                             if silence_chunks >= 7:  # ~700ms pause after full command
                                 if len(speech_buf) >= 4:
-                                    self._process_segment(b"".join(speech_buf), samplerate)
+                                    self._process_segment(b"".join(speech_buf), target_sr)
                                 speech_buf.clear()
                                 in_speech = False
                                 silence_chunks = 0
@@ -280,7 +299,7 @@ class ChinnuWakeListener:
                 segments, _info = self._fw_model.transcribe(
                     audio_f32,
                     language=lang_arg,
-                    beam_size=1,
+                    beam_size=2,
                     best_of=1,
                     temperature=0.0,
                     condition_on_previous_text=False,
@@ -289,6 +308,7 @@ class ChinnuWakeListener:
                     no_speech_threshold=0.6,
                     compression_ratio_threshold=2.4,
                     log_prob_threshold=-1.0,
+                    hotwords="Chinnu, Calculator, Chrome, Excel, Notepad, YouTube, Settings",
                 )
                 chosen = " ".join(s.text.strip() for s in segments).strip()
                 if chosen and not self._looks_like_repetition(chosen):
@@ -463,11 +483,14 @@ class VoiceSubsystem:
         self.is_speaking = True
 
         def _watch_tts() -> None:
-            if self._tts_proc:
-                self._tts_proc.wait()
-            self.is_speaking = False
-            if self.state == "speaking":
-                self.state = "listening" if (self.wake_listener and time.time() <= self.wake_listener.awaiting_command_until) else "idle"
+            try:
+                if self._tts_proc:
+                    self._tts_proc.wait()
+                time.sleep(0.30)  # 300ms post-speech echo guard
+            finally:
+                self.is_speaking = False
+                if self.state == "speaking":
+                    self.state = "listening" if (self.wake_listener and time.time() <= self.wake_listener.awaiting_command_until) else "idle"
 
         threading.Thread(target=_watch_tts, daemon=True).start()
         return {"ok": True, "message": "Speaking via Windows SAPI", "lang": lang or "en"}
