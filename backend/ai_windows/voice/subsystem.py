@@ -437,13 +437,43 @@ class ChinnuWakeListener:
             return
 
         # Direct short desktop commands also work without repeating wake word when Always-ON is active
-        low_clean = re.sub(r"[^\w\s]", "", text.lower()).strip()
+        cleaned_cmd = self._extract_direct_command(text)
+        if cleaned_cmd:
+            self._dispatch_once(cleaned_cmd, lang)
+
+    @staticmethod
+    def _extract_direct_command(text: str) -> Optional[str]:
+        """Filter negations, hypotheticals, past-tense, and incomplete fragments; keep latest self-correction."""
+        raw = text.strip()
+        if not raw or raw.endswith("?"):
+            return None
+        low = re.sub(r"[^\w\s']", " ", raw.lower())
+        low = re.sub(r"\s+", " ", low).strip()
+
+        # Reject negations, hypotheticals, and past-tense statements
+        non_cmd_markers = (
+            "don't ", "do not ", "dont ", "never ", "should i ", "i want to ",
+            "later", "yesterday", "maybe ", "if i ", "would i ",
+        )
+        if any(m in low for m in non_cmd_markers):
+            return None
+
+        # Handle mid-utterance self-corrections ("open calculator, actually open notepad")
+        for sep in (" actually ", " instead ", " sorry "):
+            if sep in low:
+                low = low.split(sep)[-1].strip()
+
+        words = low.split()
+        if len(words) < 2 or len(words) > 8:
+            return None
+
         direct_verbs = (
             "open ", "close ", "search ", "play ", "launch ", "start ",
             "scroll ", "click ", "type ", "what is ", "explain ",
         )
-        if any(low_clean.startswith(v) for v in direct_verbs) and len(low_clean.split()) <= 8:
-            self._dispatch_once(low_clean, lang)
+        if any(low.startswith(v) for v in direct_verbs):
+            return low
+        return None
 
     def stop(self) -> None:
         self._running = False
