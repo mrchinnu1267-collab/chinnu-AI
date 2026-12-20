@@ -13,6 +13,7 @@ from pydantic import BaseModel
 
 from ai_windows.automation.executor import WindowsExecutor
 from ai_windows.decisions.engine import DecisionEngine
+from ai_windows.desktop_intelligence import DesktopIntelligenceService
 from ai_windows.mcp.server import build_mcp_router, get_mcp_token
 from ai_windows.planner.engine import PlannerEngine
 from ai_windows.providers.adapters import ProviderAdapter, resolve_api_key
@@ -96,6 +97,7 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
     decider = DecisionEngine()
     executor = WindowsExecutor()
     voice = VoiceSubsystem()
+    desktop_intel = DesktopIntelligenceService()
     orchestrator = TaskOrchestrator(db, safety, observer, planner, decider, executor)
 
     app = FastAPI(title="AI WINDOWS Backend", version="0.1.0")
@@ -297,6 +299,22 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
     @app.get("/api/tasks/history")
     def task_history(limit: int = 100) -> list[dict[str, Any]]:
         return db.list_tasks(limit=limit)
+
+    @app.get("/api/desktop/apps")
+    def desktop_apps(refresh: bool = False) -> list[dict[str, Any]]:
+        return desktop_intel.discover_installed_apps(force_refresh=refresh)
+
+    @app.get("/api/desktop/apps/running")
+    def desktop_running_apps() -> list[dict[str, Any]]:
+        return desktop_intel.list_running_apps()
+
+    @app.get("/api/desktop/windows")
+    def desktop_windows() -> list[dict[str, Any]]:
+        return desktop_intel.list_windows()
+
+    @app.get("/api/desktop/apps/search")
+    def desktop_app_search(q: str = "") -> dict[str, Any]:
+        return desktop_intel.resolve_app(q)
 
     @app.post("/api/tasks/{task_id}/discard")
     def discard_task(task_id: str) -> dict[str, Any]:
