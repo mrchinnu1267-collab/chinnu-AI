@@ -167,6 +167,7 @@ class ChinnuWakeListener:
         self.confirm_attempts: int = 0
         self._confirm_timer: Optional[threading.Timer] = None
         self.on_confirm_reply: Optional[Callable[[str, bool, str], None]] = None
+        self.on_interrupt: Optional[Callable[[Optional[str], str], None]] = None
 
     def start(self) -> bool:
         if self._running:
@@ -393,9 +394,43 @@ class ChinnuWakeListener:
         self.confirm_deadline = 0.0
         self.confirm_attempts = 0
 
+    @staticmethod
+    def classify_interruption(text: str) -> tuple[bool, Optional[str]]:
+        """Detect explicit interruption ('stop', 'cancel', 'abort', 'stop that', 'leave it') + optional replacement."""
+        raw = text.strip()
+        if not raw:
+            return False, None
+        low = re.sub(r"[^\w\s']", " ", raw.lower())
+        low = re.sub(r"\s+", " ", low).strip()
+        if low.startswith(("don't ", "do not ", "dont ", "never ")):
+            return False, None
+
+        prefixes = ("stop that", "cancel that", "leave it", "stop", "cancel", "abort")
+        for p in prefixes:
+            if low == p:
+                return True, None
+            if low.startswith(p + " "):
+                rest = low[len(p) + 1 :].strip()
+                if rest.startswith("and "):
+                    rest = rest[4:].strip()
+                return True, rest or None
+        return False, None
+
     def _handle_utterance(self, text: str) -> None:
         lang = detect_language(text)
         now = time.time()
+
+        # Explicit interruption & replanning check (separate from direct-command safety filter)
+        is_int, replacement = self.classify_interruption(text)
+        if is_int:
+            self.clear_pending_confirmation()
+            self.awaiting_command_until = 0.0
+            if self.on_interrupt is not None:
+                self.on_interrupt(replacement, lang)
+                return
+            if replacement:
+                self._dispatch_once(replacement, lang)
+            return
 
         matched_wake, cleaned = self._strip_wake_word(text)
         if matched_wake:

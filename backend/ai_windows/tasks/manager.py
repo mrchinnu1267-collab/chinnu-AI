@@ -63,6 +63,7 @@ class TaskOrchestrator:
         self.active_tasks: set[str] = set()
         self._cancel_tokens: dict[str, asyncio.Event] = {}
         self._task_state_lock = threading.Lock()
+        self._desktop_exec_lock = asyncio.Lock()
         self.instruction_version: int = 0
         self.bump_ts_ns: int = 0
         self.cancelled_versions: set[int] = set()
@@ -111,6 +112,37 @@ class TaskOrchestrator:
         if ev is not None:
             self.executor.release_all_inputs_win32()
         return {"ok": True, "task_id": task_id, "status": "cancelled", "cancelled_at": ts}
+
+    async def interrupt_and_replan(
+        self,
+        replacement: Optional[str] = None,
+        mode: str = "drive",
+        source: InputSource = "voice",
+        timeout_s: float = 2.0,
+    ) -> dict[str, Any]:
+        """Cancel active task, wait for terminal state under desktop lock, then run replacement if given."""
+        active_ids = list(self.active_tasks)
+        for tid in active_ids:
+            self.cancel_task(tid, reason="Interrupted by user")
+
+        # Wait for old task(s) to reach a terminal state before starting replacement
+        deadline = time.perf_counter() + timeout_s
+        while time.perf_counter() < deadline:
+            still_running = any(
+                (t := self.db.get_task(tid)) is not None and t.get("status") not in ("cancelled", "completed", "failed")
+                for tid in active_ids
+            )
+            if not still_running:
+                break
+            await asyncio.sleep(0.02)
+        else:
+            return {"ok": False, "status": "cancel_timeout", "result_summary": "Previous task did not cancel in time"}
+
+        if not replacement:
+            return {"ok": True, "status": "cancelled", "cancelled_ids": active_ids}
+
+        async with self._desktop_exec_lock:
+            return await self.run_instruction(replacement, mode=mode, source=source)
 
     def cancel_active_tasks(self, reason: str = "Superseded by new instruction") -> None:
         had_active = bool(self._cancel_tokens)

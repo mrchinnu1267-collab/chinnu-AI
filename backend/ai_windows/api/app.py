@@ -158,9 +158,22 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
             if not voice.is_speaking:
                 voice.state = "idle"
 
+        def _on_interrupt(replacement: Optional[str], lang: str) -> None:
+            async def _handle_int() -> None:
+                res = await orchestrator.interrupt_and_replan(replacement, mode="drive", source="voice")
+                if not replacement:
+                    voice.speak("Stopped.", lang=lang)
+                elif res.get("status") == "completed":
+                    voice.speak("Stopped previous task and completed the new one.", lang=lang)
+                elif res.get("status") == "cancel_timeout":
+                    voice.speak("Previous task did not stop in time.", lang=lang)
+
+            asyncio.run_coroutine_threadsafe(_handle_int(), loop)
+
         voice.start_wake_listener(_on_voice_cmd)
         if voice.wake_listener is not None:
             voice.wake_listener.on_confirm_reply = _on_confirm_reply
+            voice.wake_listener.on_interrupt = _on_interrupt
 
     @app.get("/health")
     def health() -> dict[str, Any]:
