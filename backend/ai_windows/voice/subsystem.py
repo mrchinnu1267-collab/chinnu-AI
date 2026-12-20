@@ -167,7 +167,6 @@ class ChinnuWakeListener:
         self.confirm_attempts: int = 0
         self._confirm_timer: Optional[threading.Timer] = None
         self.on_confirm_reply: Optional[Callable[[str, bool, str], None]] = None
-        self.on_interrupt: Optional[Callable[[Optional[str], str], None]] = None
 
     def start(self) -> bool:
         if self._running:
@@ -297,7 +296,17 @@ class ChinnuWakeListener:
             try:
                 from faster_whisper import WhisperModel
                 if not hasattr(self, "_fw_model") or self._fw_model is None:
-                    self._fw_model = WhisperModel("base", device="cpu", compute_type="int8")
+                    from pathlib import Path
+                    bundled_base = None
+                    for root in (
+                        Path(sys.executable).resolve().parent.parent / "models" / "whisper" / "base",
+                        Path(sys.executable).resolve().parent / "models" / "whisper" / "base",
+                        Path(getattr(sys, "_MEIPASS", ".")) / "models" / "whisper" / "base",
+                    ):
+                        if (root / "model.bin").exists():
+                            bundled_base = str(root)
+                            break
+                    self._fw_model = WhisperModel(bundled_base or "base", device="cpu", compute_type="int8")
                 audio_f32 = np.frombuffer(raw_pcm, dtype=np.int16).astype(np.float32) / 32768.0
                 segments, _info = self._fw_model.transcribe(
                     audio_f32,
@@ -394,43 +403,9 @@ class ChinnuWakeListener:
         self.confirm_deadline = 0.0
         self.confirm_attempts = 0
 
-    @staticmethod
-    def classify_interruption(text: str) -> tuple[bool, Optional[str]]:
-        """Detect explicit interruption ('stop', 'cancel', 'abort', 'stop that', 'leave it') + optional replacement."""
-        raw = text.strip()
-        if not raw:
-            return False, None
-        low = re.sub(r"[^\w\s']", " ", raw.lower())
-        low = re.sub(r"\s+", " ", low).strip()
-        if low.startswith(("don't ", "do not ", "dont ", "never ")):
-            return False, None
-
-        prefixes = ("stop that", "cancel that", "leave it", "stop", "cancel", "abort")
-        for p in prefixes:
-            if low == p:
-                return True, None
-            if low.startswith(p + " "):
-                rest = low[len(p) + 1 :].strip()
-                if rest.startswith("and "):
-                    rest = rest[4:].strip()
-                return True, rest or None
-        return False, None
-
     def _handle_utterance(self, text: str) -> None:
         lang = detect_language(text)
         now = time.time()
-
-        # Explicit interruption & replanning check (separate from direct-command safety filter)
-        is_int, replacement = self.classify_interruption(text)
-        if is_int:
-            self.clear_pending_confirmation()
-            self.awaiting_command_until = 0.0
-            if self.on_interrupt is not None:
-                self.on_interrupt(replacement, lang)
-                return
-            if replacement:
-                self._dispatch_once(replacement, lang)
-            return
 
         matched_wake, cleaned = self._strip_wake_word(text)
         if matched_wake:
@@ -477,6 +452,7 @@ class ChinnuWakeListener:
             return
 
         # Direct short desktop commands also work without repeating wake word when Always-ON is active
+        cleaned_cmd = self._extract_direct_command(text)
         cleaned_cmd, reject_reason = self._classify_direct_command(text)
         if cleaned_cmd:
             self._dispatch_once(cleaned_cmd, lang)
@@ -484,9 +460,13 @@ class ChinnuWakeListener:
             self.last_reject_reason = reject_reason
 
     @staticmethod
+    def _extract_direct_command(text: str) -> Optional[str]:
+        """Filter negations, hypotheticals, past-tense, and incomplete fragments; keep latest self-correction."""
     def _classify_direct_command(text: str) -> tuple[Optional[str], str]:
         """Classify direct command with structured rejection reason; handles latest self-correction."""
         raw = text.strip()
+        if not raw or raw.endswith("?"):
+            return None
         if not raw:
             return None, "empty"
         if raw.endswith("?"):
@@ -494,6 +474,13 @@ class ChinnuWakeListener:
         low = re.sub(r"[^\w\s']", " ", raw.lower())
         low = re.sub(r"\s+", " ", low).strip()
 
+        # Reject negations, hypotheticals, and past-tense statements
+        non_cmd_markers = (
+            "don't ", "do not ", "dont ", "never ", "should i ", "i want to ",
+            "later", "yesterday", "maybe ", "if i ", "would i ",
+        )
+        if any(m in low for m in non_cmd_markers):
+            return None
         if any(m in low for m in ("don't ", "do not ", "dont ", "never ")):
             return None, "negation"
         if any(m in low for m in ("should i ", "i want to ", "i might ", "might ", "later", "yesterday", "maybe ", "if i ", "would i ")):
@@ -505,6 +492,8 @@ class ChinnuWakeListener:
                 low = low.split(sep)[-1].strip()
 
         words = low.split()
+        if len(words) < 2 or len(words) > 8:
+            return None
         if len(words) < 2:
             return None, "incomplete_fragment"
         if len(words) > 8:
@@ -516,6 +505,8 @@ class ChinnuWakeListener:
             "show ", "hide ", "label ",
         )
         if any(low.startswith(v) for v in direct_verbs):
+            return low
+        return None
             return low, ""
         return None, "mid_sentence_command"
 
