@@ -304,6 +304,53 @@ class WindowsExecutor:
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 
+    @staticmethod
+    def verify_action_outcome(
+        cmd: StructuredCommand,
+        mode: str,
+        timeout_ms: int = 1500,
+    ) -> dict[str, str]:
+        """Verify whether the requested desktop outcome actually occurred (separate from execution status)."""
+        if mode == "dry-run":
+            return {
+                "verification_status": "unverified",
+                "verification_method": "dry_run",
+                "message": "Dry-run simulation; no desktop state changed",
+            }
+        if cmd.action in {"launch_app", "focus_window"} and cmd.target:
+            base = cmd.target.split("\\")[-1].replace(".exe", "")
+            alias = {"calc": "calculator", "notepad": "notepad", "winword": "word", "excel": "excel"}.get(base.lower(), base)
+            chk = WindowsExecutor.wait_until_stable(timeout_ms=timeout_ms, poll_ms=50, expected_window=alias)
+            if chk.get("stable"):
+                return {
+                    "verification_status": "verified",
+                    "verification_method": "window_detection",
+                    "message": f"Verified window '{chk.get('window')}' is active",
+                }
+            return {
+                "verification_status": "failed",
+                "verification_method": "window_detection",
+                "message": f"Expected window matching '{alias}' did not become active",
+            }
+        if cmd.action == "close_window" and cmd.target:
+            fg = WindowsExecutor.get_active_window_title()
+            if cmd.target.lower() not in fg.lower():
+                return {
+                    "verification_status": "verified",
+                    "verification_method": "window_closed",
+                    "message": f"Verified '{cmd.target}' is no longer active foreground window",
+                }
+            return {
+                "verification_status": "failed",
+                "verification_method": "window_closed",
+                "message": f"Target window '{cmd.target}' is still active",
+            }
+        return {
+            "verification_status": "unverified",
+            "verification_method": "none",
+            "message": f"No post-action state check defined for '{cmd.action}'",
+        }
+
     def execute(
         self,
         cmd: StructuredCommand,

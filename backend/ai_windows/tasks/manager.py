@@ -288,6 +288,7 @@ class TaskOrchestrator:
         step_results: list[str] = []
         awaiting_confirm = False
         last_agent_cursor: Optional[tuple[int, int]] = None
+        last_verification: dict[str, str] = {"verification_status": "unverified", "verification_method": "none", "message": ""}
         for idx, cmd in enumerate(plan.commands):
             if (
                 self.safety.emergency_stopped
@@ -360,14 +361,21 @@ class TaskOrchestrator:
 
             # VERIFY post-action state for mutating drive/background actions
             verified_note = ""
-            if active_mode in {"drive", "background"} and cmd.action in {"launch_app", "open_url", "click", "hotkey"}:
-                post_frame = self.observer.capture_once(force=True)
-                post_win = self.executor.get_active_window_title()
-                if post_frame and post_frame.changed:
-                    verified_note = f" [verified: screen updated, window='{post_win or observed_window}']"
-                elif post_win and post_win != observed_window:
-                    verified_note = f" [verified: switched to '{post_win}']"
-                observed_window = post_win or observed_window
+            ver_res = self.executor.verify_action_outcome(cmd, active_mode)
+            last_verification = ver_res
+            if active_mode in {"drive", "background"} and cmd.action in {"launch_app", "open_url", "click", "hotkey", "close_window", "focus_window"}:
+                if ver_res["verification_status"] == "verified":
+                    verified_note = f" [verified: {ver_res['message']}]"
+                elif ver_res["verification_status"] == "failed":
+                    verified_note = f" [verification_failed: {ver_res['message']}]"
+                else:
+                    post_frame = self.observer.capture_once(force=True)
+                    post_win = self.executor.get_active_window_title()
+                    if post_frame and post_frame.changed:
+                        verified_note = f" [verified: screen updated, window='{post_win or observed_window}']"
+                    elif post_win and post_win != observed_window:
+                        verified_note = f" [verified: switched to '{post_win}']"
+                    observed_window = post_win or observed_window
 
             self.db.add_task_step(
                 task_id,
@@ -404,7 +412,9 @@ class TaskOrchestrator:
             self.active_tasks.discard(task_id)
             self.active_task_id = None
 
-        return self.db.get_task(task_id)  # type: ignore
+        res = self.db.get_task(task_id) or {}
+        res["verification"] = last_verification
+        return res
 
     def resolve_confirmation(self, step_id: str, approved: bool) -> dict[str, Any]:
         pending = self.pending_confirmations.pop(step_id, None)
