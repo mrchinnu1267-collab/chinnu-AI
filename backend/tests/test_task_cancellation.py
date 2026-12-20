@@ -18,7 +18,7 @@ from ai_windows.vision.observer import ScreenObserver
 
 def test_task_cancellation_lifecycle_and_isolation(tmp_path: Path) -> None:
     db = Database(tmp_path / "cancel.db")
-    orch = TaskOrchestrator(db, SafetyGate(db), ScreenObserver(), PlannerEngine(), DecisionEngine(), WindowsExecutor())
+    orch = TaskOrchestrator(db, SafetyGate(), ScreenObserver(), PlannerEngine(), DecisionEngine(), WindowsExecutor())
 
     t_a = db.create_task("Task A", mode="dry-run", priority=1, provider_id="ollama", model_name="moondream:latest")
     t_b = db.create_task("Task B", mode="dry-run", priority=1, provider_id="ollama", model_name="moondream:latest")
@@ -67,3 +67,46 @@ def test_task_cancel_and_status_http_endpoints(tmp_path: Path) -> None:
 
         assert client.post("/api/tasks/nonexistent_id/cancel").status_code == 404
         assert client.get("/api/tasks/nonexistent_id/status").status_code == 404
+
+
+def test_mid_execution_cancellation_stops_remaining_steps_and_never_reports_completed(tmp_path: Path) -> None:
+    """Real multi-step execution: Step 1 runs -> cancel_task fires -> Steps 2 & 3 never run -> status == 'cancelled'."""
+    from types import SimpleNamespace
+    from ai_windows.planner.engine import StructuredCommand
+
+    db = Database(tmp_path / "mid_exec_cancel.db")
+    orch = TaskOrchestrator(db, SafetyGate(), ScreenObserver(), PlannerEngine(), DecisionEngine(), WindowsExecutor())
+
+    executed_steps: list[str] = []
+    plan = SimpleNamespace(
+        summary="3-step desktop task",
+        commands=[
+            StructuredCommand(action="wait", duration_ms=10, target="step1"),
+            StructuredCommand(action="type", text="should_not_type", target="step2"),
+            StructuredCommand(action="press", key="enter", target="step3"),
+        ],
+    )
+
+    orig_execute = orch.executor.execute
+
+    def _wrapped_execute(cmd, mode="drive", **kwargs):
+        executed_steps.append(cmd.target or cmd.action)
+        res = orig_execute(cmd, mode="dry-run")
+        if cmd.target == "step1":
+            # Cancel mid-execution right after step1 finishes
+            assert orch.active_task_id is not None
+            orch.cancel_task(orch.active_task_id, reason="Mid-execution cancel")
+        return res
+
+    async def _run() -> dict:
+        with patch.object(orch.planner, "plan", return_value=plan), \
+             patch.object(orch.executor, "execute", side_effect=_wrapped_execute), \
+             patch.object(orch.executor, "release_all_inputs_win32") as mock_rel:
+            out = await orch.run_instruction("run 3 steps", mode="drive")
+            assert mock_rel.called
+            return out
+
+    result = asyncio.run(_run())
+    assert result["status"] == "cancelled"
+    assert executed_steps == ["step1"]
+
