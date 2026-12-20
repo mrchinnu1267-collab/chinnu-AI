@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
+from ai_windows.desktop_intelligence import DesktopIntelligenceService
 from ai_windows.planner.engine import StructuredCommand
 
 _ENGINE_EXE = (
@@ -76,6 +77,56 @@ class ExecutionOutcome:
 
 class WindowsExecutor:
     """Executes validated StructuredCommands on Windows (or simulates in dry-run/guide)."""
+
+    def __init__(self, desktop_intelligence: Optional[DesktopIntelligenceService] = None) -> None:
+        self.desktop_intelligence = desktop_intelligence or DesktopIntelligenceService()
+
+    def open_or_focus_application(self, app_name: str, allow_reuse: bool = True) -> dict[str, Any]:
+        """Resolve app via DesktopIntelligence: focus existing single window, flag ambiguous, or launch installed."""
+        resolved = self.desktop_intelligence.resolve_app(app_name)
+        wins = resolved.get("window_matches") or []
+        if len(wins) == 1 and allow_reuse:
+            hwnd = int(wins[0]["hwnd"])
+            title = str(wins[0]["title"])
+            if sys.platform == "win32":
+                user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+                if not user32.IsWindow(hwnd):
+                    # Stale handle -> refresh windows once
+                    resolved = self.desktop_intelligence.resolve_app(app_name)
+                    wins = resolved.get("window_matches") or []
+                    if len(wins) != 1:
+                        hwnd = 0
+                    else:
+                        hwnd = int(wins[0]["hwnd"])
+                        title = str(wins[0]["title"])
+                if hwnd:
+                    fg = user32.GetForegroundWindow()
+                    fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+                    my_tid = ctypes.windll.kernel32.GetCurrentThreadId()  # type: ignore[attr-defined]
+                    if fg_tid and fg_tid != my_tid:
+                        user32.AttachThreadInput(my_tid, fg_tid, True)
+                    user32.ShowWindow(hwnd, 9)
+                    user32.SetForegroundWindow(hwnd)
+                    if fg_tid and fg_tid != my_tid:
+                        user32.AttachThreadInput(my_tid, fg_tid, False)
+                    if int(user32.GetForegroundWindow() or 0) == hwnd:
+                        return {"status": "focused", "verified": True, "hwnd": hwnd, "title": title}
+                    return {"status": "unverified", "verified": False, "hwnd": hwnd, "title": title}
+            return {"status": "focused", "verified": True, "hwnd": hwnd, "title": title}
+
+        if len(wins) > 1:
+            return {"status": "ambiguous", "verified": False, "windows": wins}
+
+        matches = resolved.get("installed_matches") or []
+        if not resolved.get("installed") or not matches:
+            return {"status": "not_found", "verified": False, "message": f"Application '{app_name}' is not installed"}
+
+        exe = str(matches[0]["executable"])
+        subprocess.Popen([exe])
+        chk = self.wait_until_stable(timeout_ms=1500, poll_ms=50, expected_window=resolved["normalized_query"])
+        if chk.get("stable"):
+            return {"status": "launched", "verified": True, "executable": exe, "window": chk.get("window")}
+        return {"status": "verification_failed", "verified": False, "executable": exe}
 
     @staticmethod
     def get_active_window_title() -> str:
