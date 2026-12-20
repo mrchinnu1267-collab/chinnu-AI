@@ -64,6 +64,7 @@ class TaskOrchestrator:
         self._cancel_tokens: dict[str, asyncio.Event] = {}
         self._task_state_lock = threading.Lock()
         self._desktop_exec_lock = asyncio.Lock()
+        self._replacement_generation: int = 0
         self.instruction_version: int = 0
         self.bump_ts_ns: int = 0
         self.cancelled_versions: set[int] = set()
@@ -120,14 +121,22 @@ class TaskOrchestrator:
         source: InputSource = "voice",
         timeout_s: float = 2.0,
     ) -> dict[str, Any]:
-        """Cancel active task, wait for terminal state under desktop lock, then run replacement if given."""
-        active_ids = list(self.active_tasks)
+        """Cancel active task, wait for terminal state under desktop lock, then run only the latest replacement."""
+        with self._task_state_lock:
+            self._replacement_generation += 1
+            generation = self._replacement_generation
+            active_ids = list(self.active_tasks)
+
         for tid in active_ids:
             self.cancel_task(tid, reason="Interrupted by user")
+
+        await asyncio.sleep(0)  # Yield once so same-tick newer replacement can supersede
 
         # Wait for old task(s) to reach a terminal state before starting replacement
         deadline = time.perf_counter() + timeout_s
         while time.perf_counter() < deadline:
+            if generation != self._replacement_generation:
+                return {"ok": False, "status": "superseded", "result_summary": "Superseded by newer replacement"}
             still_running = any(
                 (t := self.db.get_task(tid)) is not None and t.get("status") not in ("cancelled", "completed", "failed")
                 for tid in active_ids
@@ -138,10 +147,15 @@ class TaskOrchestrator:
         else:
             return {"ok": False, "status": "cancel_timeout", "result_summary": "Previous task did not cancel in time"}
 
+        if generation != self._replacement_generation:
+            return {"ok": False, "status": "superseded", "result_summary": "Superseded by newer replacement"}
+
         if not replacement:
             return {"ok": True, "status": "cancelled", "cancelled_ids": active_ids}
 
         async with self._desktop_exec_lock:
+            if generation != self._replacement_generation:
+                return {"ok": False, "status": "superseded", "result_summary": "Superseded while waiting for desktop lock"}
             return await self.run_instruction(replacement, mode=mode, source=source)
 
     def cancel_active_tasks(self, reason: str = "Superseded by new instruction") -> None:

@@ -56,3 +56,43 @@ def test_interrupt_timeout_does_not_launch_replacement(tmp_path: Path) -> None:
 
     res = asyncio.run(_run())
     assert res["status"] == "cancel_timeout"
+
+
+def test_rapid_replacement_generation_supersedes_older_request(tmp_path: Path) -> None:
+    """C2/C3: Rapid B then C supersedes B; only latest generation C executes."""
+    db = Database(tmp_path / "int_gen.db")
+    orch = TaskOrchestrator(db, SafetyGate(), ScreenObserver(), PlannerEngine(), DecisionEngine(), WindowsExecutor())
+
+    task_a = db.create_task("Task A", mode="dry-run", priority=1, provider_id="ollama", model_name="moondream:latest")
+    db.update_task(task_a["id"], status="active")
+    orch.active_tasks.add(task_a["id"])
+    orch._cancel_tokens[task_a["id"]] = asyncio.Event()
+
+    async def _run() -> tuple[dict, dict]:
+        with patch.object(orch.executor, "release_all_inputs_win32"):
+            # Launch B and C concurrently; C bumps generation so B must return superseded
+            res_b, res_c = await asyncio.gather(
+                orch.interrupt_and_replan("open notepad", mode="dry-run"),
+                orch.interrupt_and_replan("open calculator", mode="dry-run"),
+            )
+            return res_b, res_c
+
+    res_b, res_c = asyncio.run(_run())
+    assert res_b["status"] == "superseded"
+    assert res_c["status"] == "completed"
+    assert res_c["instruction"] == "open calculator"
+
+
+def test_natural_completion_during_interrupt_remains_consistent(tmp_path: Path) -> None:
+    """C5: If Task A already finished naturally, cancel_task returns already_completed cleanly."""
+    db = Database(tmp_path / "int_nat.db")
+    orch = TaskOrchestrator(db, SafetyGate(), ScreenObserver(), PlannerEngine(), DecisionEngine(), WindowsExecutor())
+
+    task_a = db.create_task("Task A", mode="dry-run", priority=1, provider_id="ollama", model_name="moondream:latest")
+    db.update_task(task_a["id"], status="completed", result_summary="done")
+
+    res = asyncio.run(orch.interrupt_and_replan("open notepad", mode="dry-run"))
+    assert db.get_task(task_a["id"])["status"] == "completed"  # type: ignore[index]
+    assert res["status"] == "completed"
+    assert res["instruction"] == "open notepad"
+
