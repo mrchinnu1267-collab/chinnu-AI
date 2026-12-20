@@ -80,6 +80,7 @@ class PreferenceReq(BaseModel):
 
 def create_app(db_path: Optional[str] = None) -> FastAPI:
     db = Database(db_path or os.getenv("AI_WINDOWS_DB_PATH") or None)
+    db.recover_incomplete_tasks("backend_restart")
     safety = SafetyGate()
     observer = ScreenObserver(
         max_edge=int(db.get_setting("capture_max_edge", "1280")),
@@ -286,6 +287,17 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
     @app.get("/api/tasks")
     def list_tasks(status: Optional[str] = None, limit: int = 100) -> list[dict[str, Any]]:
         return db.list_tasks(status=status, limit=limit)
+
+    @app.get("/api/tasks/history")
+    def task_history(limit: int = 100) -> list[dict[str, Any]]:
+        return db.list_tasks(limit=limit)
+
+    @app.post("/api/tasks/{task_id}/discard")
+    def discard_task(task_id: str) -> dict[str, Any]:
+        res = db.discard_task(task_id)
+        if res.get("status") == "not_found":
+            raise HTTPException(status_code=404, detail="Task not found")
+        return res
 
     @app.get("/api/tasks/{task_id}")
     def get_task(task_id: str) -> dict[str, Any]:

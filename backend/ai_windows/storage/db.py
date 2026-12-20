@@ -361,6 +361,34 @@ class Database:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def recover_incomplete_tasks(self, reason: str = "backend_restart") -> int:
+        """Mark unfinished tasks from a previous process as 'interrupted' without replaying them."""
+        now = time.time()
+        cur = self._conn.execute(
+            """
+            UPDATE tasks
+               SET status = 'interrupted',
+                   result_summary = COALESCE(NULLIF(result_summary, ''), ?),
+                   finished_at = COALESCE(finished_at, ?)
+             WHERE status IN ('pending', 'active', 'queued', 'running', 'cancelling', 'awaiting_confirm')
+            """,
+            (f"Interrupted ({reason})", now),
+        )
+        self._conn.commit()
+        return int(cur.rowcount or 0)
+
+    def discard_task(self, task_id: str) -> dict[str, Any]:
+        """Mark an interrupted task as discarded (rejected if already completed/discarded)."""
+        t = self.get_task(task_id)
+        if not t:
+            return {"ok": False, "status": "not_found"}
+        if t["status"] == "discarded":
+            return {"ok": False, "status": "already_discarded"}
+        if t["status"] in ("completed", "failed"):
+            return {"ok": False, "status": "already_completed"}
+        self.update_task(task_id, status="discarded", result_summary="Discarded by user", finished_at=time.time())
+        return {"ok": True, "task_id": task_id, "status": "discarded"}
+
     def add_task_step(
         self,
         task_id: str,
