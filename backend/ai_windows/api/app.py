@@ -281,6 +281,26 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Task not found")
         return t
 
+    @app.get("/api/tasks/{task_id}/status")
+    def get_task_status(task_id: str) -> dict[str, Any]:
+        t = db.get_task(task_id)
+        if not t:
+            raise HTTPException(status_code=404, detail="Task not found")
+        return {
+            "task_id": t["id"],
+            "status": t["status"],
+            "result_summary": t.get("result_summary"),
+            "error": t.get("error"),
+            "finished_at": t.get("finished_at"),
+        }
+
+    @app.post("/api/tasks/{task_id}/cancel")
+    def cancel_task_by_id(task_id: str) -> dict[str, Any]:
+        res = orchestrator.cancel_task(task_id)
+        if res.get("status") == "not_found":
+            raise HTTPException(status_code=404, detail="Task not found")
+        return res
+
     @app.post("/api/confirm")
     def confirm_step(req: ConfirmReplyReq) -> dict[str, Any]:
         return orchestrator.resolve_confirmation(req.step_id, req.approved)

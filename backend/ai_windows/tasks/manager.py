@@ -85,6 +85,30 @@ class TaskOrchestrator:
             "cancelled_task_ids": cancelled_ids,
         }
 
+    def cancel_task(self, task_id: str, reason: str = "Cancelled by user") -> dict[str, Any]:
+        """Cancel a specific task by task_id without cancelling other independent tasks."""
+        task = self.db.get_task(task_id)
+        if not task:
+            return {"ok": False, "task_id": task_id, "status": "not_found"}
+        cur_status = task.get("status")
+        if cur_status in ("completed", "failed"):
+            return {"ok": False, "task_id": task_id, "status": "already_completed", "terminal_status": cur_status}
+        if cur_status == "cancelled":
+            return {"ok": True, "task_id": task_id, "status": "cancelled", "idempotent": True}
+
+        ev = self._cancel_tokens.pop(task_id, None)
+        if ev is not None:
+            ev.set()
+        self.active_tasks.discard(task_id)
+        if self.active_task_id == task_id:
+            self.active_task_id = None
+        self.output_mgr.cancel_request(task_id)
+        ts = time.time()
+        self.db.update_task(task_id, status="cancelled", result_summary=reason, finished_at=ts)
+        if ev is not None:
+            self.executor.release_all_inputs_win32()
+        return {"ok": True, "task_id": task_id, "status": "cancelled", "cancelled_at": ts}
+
     def cancel_active_tasks(self, reason: str = "Superseded by new instruction") -> None:
         had_active = bool(self._cancel_tokens)
         for tid, ev in list(self._cancel_tokens.items()):
